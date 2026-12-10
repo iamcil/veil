@@ -5,27 +5,23 @@ import { StudioMode } from '../types/vtuber';
 interface ModeOption {
   id: StudioMode;
   label: string;
-  hint: string;
   icon: React.ReactNode;
 }
 
 const MODE_OPTIONS: ModeOption[] = [
   {
     id: '3d',
-    label: '3D VRM',
-    hint: 'Full skeletal .vrm avatars',
+    label: '3D',
     icon: <Box size={14} strokeWidth={1.75} />,
   },
   {
     id: '2d',
-    label: '2D VTuber',
-    hint: 'Layered 2.5D face & hand rig',
+    label: '2D',
     icon: <Layers size={14} strokeWidth={1.75} />,
   },
   {
     id: 'png',
-    label: 'PNGTuber',
-    hint: 'Voice-reactive PNG sprites',
+    label: 'PNG',
     icon: <ImageIcon size={14} strokeWidth={1.75} />,
   },
 ];
@@ -90,7 +86,7 @@ export const ModeSelector: React.FC<ModeSelectorProps> = ({ mode, onChangeMode }
         <div
           role="listbox"
           aria-label="Studio mode"
-          className="absolute left-0 top-full mt-1.5 z-50 w-56 p-1 rounded-lg border border-line bg-surface-glass backdrop-blur-md"
+          className="absolute left-0 top-full mt-1.5 z-50 w-32 p-1 rounded-lg border border-line bg-surface-glass backdrop-blur-md"
         >
           {MODE_OPTIONS.map((opt) => {
             const selected = opt.id === mode;
@@ -105,18 +101,15 @@ export const ModeSelector: React.FC<ModeSelectorProps> = ({ mode, onChangeMode }
                   setOpen(false);
                   triggerRef.current?.focus();
                 }}
-                className={`w-full px-2.5 py-2 rounded-md text-left flex items-center justify-between gap-2.5 transition-colors duration-100 cursor-pointer ${
+                className={`w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between gap-2 transition-colors duration-100 cursor-pointer ${
                   selected
                     ? 'bg-hover-strong text-ink-strong font-medium'
                     : 'text-ink-secondary hover:bg-hover hover:text-ink-strong'
                 }`}
               >
-                <div className="flex items-start gap-2.5 min-w-0">
-                  <span className="mt-0.5 text-ink-muted shrink-0">{opt.icon}</span>
-                  <div className="min-w-0">
-                    <div className="text-xs leading-tight">{opt.label}</div>
-                    <div className="text-2xs text-ink-faint truncate mt-0.5">{opt.hint}</div>
-                  </div>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-ink-muted shrink-0">{opt.icon}</span>
+                  <span className="text-xs leading-tight">{opt.label}</span>
                 </div>
                 {selected && <Check size={13} strokeWidth={2} className="text-ink-strong shrink-0" />}
               </button>
