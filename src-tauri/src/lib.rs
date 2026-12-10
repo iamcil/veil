@@ -154,6 +154,18 @@ fn configure_linux_media_permissions<R: tauri::Runtime>(window: &tauri::WebviewW
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    {
+        // WebKitGTK's DMA-BUF renderer frequently yields transparent/corrupted
+        // pixels on drawImage(video) / WebGL texImage2D(video) on Debian/Wayland
+        // (Mesa, Apple GPU, NVIDIA). Disable it unless the user explicitly overrides.
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+            && std::env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM").is_none()
+        {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
+
     let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
     let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "none".into());
     let display = std::env::var("DISPLAY").unwrap_or_else(|_| "none".into());

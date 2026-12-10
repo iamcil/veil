@@ -475,9 +475,13 @@ function solvePoseLeg(
 }
 
 export class WebcamTracker {
+  private vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>> | null = null;
   private faceLandmarker: FaceLandmarker | null = null;
   private handLandmarker: HandLandmarker | null = null;
   private poseLandmarker: PoseLandmarker | null = null;
+  private activeDelegate: 'GPU' | 'CPU' = 'GPU';
+  private switchingDelegate = false;
+  private zeroDetectionFrames = 0;
   private stream: MediaStream | null = null;
   private video: HTMLVideoElement | null = null;
   private lastTimestampMs = 0;
@@ -487,12 +491,17 @@ export class WebcamTracker {
   private loggedFirstHand = false;
   private loggedFirstBody = false;
   private liveFrameConfirmed = false;
+  private frameReadbackOpaque = true;
   private trackProbeStarted = false;
   private usingTrackProcessor = false;
   private trackProcessorStop: (() => void) | null = null;
+  private bitmapProbeStarted = false;
+  private usingBitmapFallback = false;
+  private bitmapLoopStop: (() => void) | null = null;
   private frameCanvas: HTMLCanvasElement | null = null;
   private frameCanvasReady = false;
   private frameCanvasUpdated = false;
+  private workCanvas: HTMLCanvasElement | null = null;
   private loggedStaticCurrentTime = false;
   private stalledTicks = 0;
   private sameTimeTicks = 0;
@@ -540,23 +549,49 @@ export class WebcamTracker {
     addLog('info', 'Tracker', 'Reset head calibration.');
   }
 
-  async init(onProgress?: (msg: string) => void): Promise<void> {
-    if (this.initialized) return;
+  getStream(): MediaStream | null {
+    return this.stream;
+  }
 
-    onProgress?.('Loading tracking runtime...');
-    addLog('info', 'Tracker', 'Loading MediaPipe WASM fileset from /mediapipe/wasm...');
-    const vision = await FilesetResolver.forVisionTasks('/mediapipe/wasm');
-    addLog('success', 'Tracker', 'MediaPipe WASM runtime loaded.');
+  private detectSoftwareWebGL(): boolean {
+    try {
+      const gl = document.createElement('canvas').getContext('webgl2');
+      if (!gl) return true;
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+      const rendererLabel = String(gl.getParameter(param));
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(rendererLabel);
+    } catch {
+      return true;
+    }
+  }
 
+  private async createLandmarkers(
+    vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>,
+    preferCpu: boolean,
+  ): Promise<{
+    face: FaceLandmarker;
+    hand: HandLandmarker;
+    pose: PoseLandmarker;
+    delegate: 'GPU' | 'CPU';
+  }> {
+    let anyCpu = preferCpu;
     const loadWithFallback = async <T>(
       label: string,
       factory: (delegate: 'GPU' | 'CPU') => Promise<T>,
     ): Promise<T> => {
+      if (preferCpu) {
+        const res = await factory('CPU');
+        addLog('success', 'Tracker', `${label} ready (CPU delegate).`);
+        return res;
+      }
       try {
         const res = await factory('GPU');
         addLog('success', 'Tracker', `${label} ready (GPU delegate).`);
         return res;
       } catch (gpuErr) {
+        anyCpu = true;
         addLog(
           'warn',
           'Tracker',
@@ -569,7 +604,6 @@ export class WebcamTracker {
       }
     };
 
-    onProgress?.('Loading face, hand & body models...');
     const [face, hand, pose] = await Promise.all([
       loadWithFallback('FaceLandmarker', (delegate) =>
         FaceLandmarker.createFromOptions(vision, {
@@ -602,9 +636,86 @@ export class WebcamTracker {
       ),
     ]);
 
+    return { face, hand, pose, delegate: anyCpu ? 'CPU' : 'GPU' };
+  }
+
+  private async fallbackToCpuDelegate(): Promise<void> {
+    if (this.switchingDelegate || this.activeDelegate === 'CPU' || !this.vision || !this.initialized) {
+      return;
+    }
+    this.switchingDelegate = true;
+    addLog(
+      'warn',
+      'Tracker',
+      'GPU delegate produced no detections on live frames; switching MediaPipe to CPU delegate...',
+    );
+    try {
+      const next = await this.createLandmarkers(this.vision, true);
+      if (!this.initialized) {
+        next.face.close();
+        next.hand.close();
+        next.pose.close();
+        return;
+      }
+      const oldFace = this.faceLandmarker;
+      const oldHand = this.handLandmarker;
+      const oldPose = this.poseLandmarker;
+      this.faceLandmarker = next.face;
+      this.handLandmarker = next.hand;
+      this.poseLandmarker = next.pose;
+      this.activeDelegate = 'CPU';
+      this.zeroDetectionFrames = 0;
+      oldFace?.close();
+      oldHand?.close();
+      oldPose?.close();
+      addLog('success', 'Tracker', 'Switched MediaPipe trackers to CPU delegate.');
+    } catch (err) {
+      addLog(
+        'error',
+        'Tracker',
+        'Failed to switch MediaPipe to CPU delegate',
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      this.switchingDelegate = false;
+    }
+  }
+
+  async init(onProgress?: (msg: string) => void): Promise<void> {
+    if (this.initialized) return;
+
+    onProgress?.('Loading tracking runtime...');
+    addLog('info', 'Tracker', 'Loading MediaPipe WASM fileset from /mediapipe/wasm...');
+    let vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>;
+    try {
+      vision = await FilesetResolver.forVisionTasks('/mediapipe/wasm');
+    } catch (localErr) {
+      addLog(
+        'warn',
+        'Tracker',
+        'Local MediaPipe WASM fileset failed, falling back to CDN...',
+        localErr instanceof Error ? localErr.message : String(localErr),
+      );
+      vision = await FilesetResolver.forVisionTasks(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm',
+      );
+    }
+    this.vision = vision;
+    addLog('success', 'Tracker', 'MediaPipe WASM runtime loaded.');
+
+    const preferCpu = this.detectSoftwareWebGL();
+    if (preferCpu) {
+      addLog('info', 'Tracker', 'Software WebGL detected; using MediaPipe CPU delegate.');
+    }
+
+    onProgress?.('Loading face, hand & body models...');
+    const { face, hand, pose, delegate } = await this.createLandmarkers(vision, preferCpu);
+
     this.faceLandmarker = face;
     this.handLandmarker = hand;
     this.poseLandmarker = pose;
+    this.activeDelegate = delegate;
+    this.zeroDetectionFrames = 0;
     this.initialized = true;
   }
 
@@ -764,8 +875,12 @@ export class WebcamTracker {
     this.loggedFirstHand = false;
     this.loggedFirstBody = false;
     this.liveFrameConfirmed = false;
+    this.frameReadbackOpaque = true;
+    this.zeroDetectionFrames = 0;
     this.trackProbeStarted = false;
     this.usingTrackProcessor = false;
+    this.bitmapProbeStarted = false;
+    this.usingBitmapFallback = false;
     this.frameCanvasReady = false;
     this.frameCanvasUpdated = false;
     this.loggedStaticCurrentTime = false;
@@ -799,6 +914,8 @@ export class WebcamTracker {
   stopCamera(): void {
     this.trackProcessorStop?.();
     this.trackProcessorStop = null;
+    this.bitmapLoopStop?.();
+    this.bitmapLoopStop = null;
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop());
       this.stream = null;
@@ -812,8 +929,12 @@ export class WebcamTracker {
     this.frameIndex = 0;
     this.avgDetectMs = 0;
     this.liveFrameConfirmed = false;
+    this.frameReadbackOpaque = true;
+    this.zeroDetectionFrames = 0;
     this.trackProbeStarted = false;
     this.usingTrackProcessor = false;
+    this.bitmapProbeStarted = false;
+    this.usingBitmapFallback = false;
     this.frameCanvasReady = false;
     this.frameCanvasUpdated = false;
     this.loggedStaticCurrentTime = false;
@@ -923,8 +1044,9 @@ export class WebcamTracker {
             const stats = this.sampleCanvasSource(vf as unknown as CanvasImageSource);
             if (stats) {
               lastSummary = `rgba(${stats.avgR},${stats.avgG},${stats.avgB},${stats.avgA}) luma=${stats.minLuma}..${stats.maxLuma}, format=${vf.format ?? 'unknown'}, coded=${vf.codedWidth}×${vf.codedHeight}`;
-              if (stats.maxLuma - stats.minLuma > 2 && stats.avgA > 0) {
+              if (stats.maxLuma - stats.minLuma > 2 && stats.avgA >= 200) {
                 this.usingTrackProcessor = true;
+                this.frameReadbackOpaque = true;
                 this.liveFrameConfirmed = true;
                 addLog(
                   'success',
@@ -979,10 +1101,78 @@ export class WebcamTracker {
     }
   }
 
+  private async tryBitmapFallback(video: HTMLVideoElement): Promise<void> {
+    if (this.bitmapProbeStarted || typeof createImageBitmap !== 'function') return;
+    this.bitmapProbeStarted = true;
+
+    let stopped = false;
+    let timer = 0;
+    const cleanup = () => {
+      stopped = true;
+      if (timer) window.clearTimeout(timer);
+    };
+    this.bitmapLoopStop = cleanup;
+
+    const testAndPump = async () => {
+      if (stopped || !this.video || this.video !== video) return;
+      try {
+        const bmp = await createImageBitmap(video);
+        try {
+          const stats = this.sampleCanvasSource(bmp);
+          if (stats && stats.avgA >= 200 && stats.maxLuma - stats.minLuma > 2) {
+            if (!this.usingBitmapFallback) {
+              this.usingBitmapFallback = true;
+              this.frameReadbackOpaque = true;
+              this.liveFrameConfirmed = true;
+              addLog(
+                'success',
+                'Camera',
+                `ImageBitmap fallback active (${bmp.width}×${bmp.height}, rgba(${stats.avgR},${stats.avgG},${stats.avgB},${stats.avgA})).`,
+              );
+            }
+            const scale = Math.min(1, 640 / Math.max(1, bmp.width), 480 / Math.max(1, bmp.height));
+            const tw = Math.max(2, Math.round(bmp.width * scale));
+            const th = Math.max(2, Math.round(bmp.height * scale));
+            if (!this.frameCanvas) {
+              this.frameCanvas = document.createElement('canvas');
+            }
+            if (this.frameCanvas.width !== tw || this.frameCanvas.height !== th) {
+              this.frameCanvas.width = tw;
+              this.frameCanvas.height = th;
+            }
+            const fCtx = this.frameCanvas.getContext('2d');
+            if (fCtx) {
+              fCtx.drawImage(bmp, 0, 0, tw, th);
+              this.frameCanvasReady = true;
+              this.frameCanvasUpdated = true;
+            }
+          } else {
+            cleanup();
+            return;
+          }
+        } finally {
+          bmp.close();
+        }
+      } catch {
+        cleanup();
+        return;
+      }
+
+      if (!stopped && this.usingBitmapFallback) {
+        timer = window.setTimeout(() => {
+          void testAndPump();
+        }, 33);
+      }
+    };
+
+    await testAndPump();
+  }
+
   private inspectVideoFrames(video: HTMLVideoElement, source: CanvasImageSource, frameIdx: number): void {
     if (this.liveFrameConfirmed) return;
     const shouldInspect =
       frameIdx === 0 ||
+      frameIdx === 5 ||
       frameIdx === 15 ||
       frameIdx === 45 ||
       frameIdx === 90 ||
@@ -992,28 +1182,33 @@ export class WebcamTracker {
     try {
       const stats = this.sampleCanvasSource(source);
       if (!stats) return;
-      if (stats.maxLuma - stats.minLuma > 2 && stats.avgA > 0) {
+      if (stats.maxLuma - stats.minLuma > 2 && stats.avgA >= 200) {
         this.liveFrameConfirmed = true;
+        this.frameReadbackOpaque = true;
         addLog(
           'success',
           'Camera',
           `Live video frames flowing (${video.videoWidth}×${video.videoHeight}, rgba(${stats.avgR},${stats.avgG},${stats.avgB},${stats.avgA}), luma ${stats.minLuma}..${stats.maxLuma} at frame #${frameIdx}).`,
         );
       } else {
+        this.frameReadbackOpaque = stats.avgA >= 200;
         const hint =
-          stats.avgA === 0
-            ? 'Canvas drawImage(video) emitted transparent alpha=0 pixels (WebKitGTK DMA-BUF/compositor readback blocked).'
+          stats.avgA < 200
+            ? `Canvas drawImage(video) emitted transparent/partial pixels (alpha=${stats.avgA}/255) — WebKitGTK DMA-BUF readback blocked; set WEBKIT_DISABLE_DMABUF_RENDERER=1.`
             : frameIdx === 0
               ? 'Checking follow-up frames for camera sensor warm-up vs WebKitGTK DMA-BUF / PipeWire pipeline.'
-              : 'Still flat after warm-up; check WEBKIT_DMABUF_RENDERER_FORCE_SHM=1 / WEBKIT_DISABLE_DMABUF_RENDERER=1 or PipeWire/libcamera camera feed.';
+              : 'Still flat after warm-up; check WEBKIT_DISABLE_DMABUF_RENDERER=1 or PipeWire/libcamera camera feed.';
         addLog(
           'warn',
           'Camera',
-          `Video frame #${frameIdx} (${video.videoWidth}×${video.videoHeight}) is uniform rgba(${stats.avgR},${stats.avgG},${stats.avgB},${stats.avgA})`,
+          `Video frame #${frameIdx} (${video.videoWidth}×${video.videoHeight}) unusable: rgba(${stats.avgR},${stats.avgG},${stats.avgB},${stats.avgA}), luma ${stats.minLuma}..${stats.maxLuma}`,
           hint,
         );
-        if (frameIdx >= 15 && !this.trackProbeStarted) {
+        if ((stats.avgA < 200 || frameIdx >= 15) && !this.trackProbeStarted) {
           void this.probeOrSwitchTrackProcessor();
+        }
+        if (stats.avgA < 200 && frameIdx >= 5 && !this.bitmapProbeStarted && !this.usingTrackProcessor) {
+          void this.tryBitmapFallback(video);
         }
       }
     } catch (err) {
@@ -1058,7 +1253,12 @@ export class WebcamTracker {
     this.stalledTicks = 0;
 
     const perfNow = performance.now();
-    if (this.usingTrackProcessor && this.frameCanvasReady && this.frameCanvasUpdated) {
+    const hasSideCanvas =
+      (this.usingTrackProcessor || this.usingBitmapFallback) &&
+      this.frameCanvasReady &&
+      this.frameCanvas;
+
+    if (hasSideCanvas && this.frameCanvasUpdated) {
       this.frameCanvasUpdated = false;
     } else if (video.currentTime === this.lastVideoTime) {
       this.sameTimeTicks++;
@@ -1083,13 +1283,41 @@ export class WebcamTracker {
       this.lastVideoTime = video.currentTime;
     }
 
-    const frameSource: HTMLVideoElement | HTMLCanvasElement =
-      this.usingTrackProcessor && this.frameCanvasReady && this.frameCanvas
-        ? this.frameCanvas
-        : video;
+    const rawSource: HTMLVideoElement | HTMLCanvasElement =
+      hasSideCanvas && this.frameCanvas ? this.frameCanvas : video;
+
+    const srcW = rawSource instanceof HTMLVideoElement ? rawSource.videoWidth : rawSource.width;
+    const srcH = rawSource instanceof HTMLVideoElement ? rawSource.videoHeight : rawSource.height;
+
+    // Copy to a compact working canvas (<=640x480) so MediaPipe doesn't rely on
+    // WebKitGTK HTMLVideoElement -> WebGL texImage2D and runs fast even on 720p/1080p cams.
+    let inspectSource: CanvasImageSource = rawSource;
+    if (rawSource instanceof HTMLVideoElement && srcW > 0 && srcH > 0) {
+      const scale = Math.min(1, 640 / srcW, 480 / srcH);
+      const tw = Math.max(2, Math.round(srcW * scale));
+      const th = Math.max(2, Math.round(srcH * scale));
+      if (!this.workCanvas) {
+        this.workCanvas = document.createElement('canvas');
+      }
+      if (this.workCanvas.width !== tw || this.workCanvas.height !== th) {
+        this.workCanvas.width = tw;
+        this.workCanvas.height = th;
+      }
+      const wCtx = this.workCanvas.getContext('2d');
+      if (wCtx) {
+        wCtx.clearRect(0, 0, tw, th);
+        wCtx.drawImage(rawSource, 0, 0, tw, th);
+        inspectSource = this.workCanvas;
+      }
+    }
 
     const frameIdx = this.frameIndex++;
-    this.inspectVideoFrames(video, frameSource, frameIdx);
+    this.inspectVideoFrames(video, inspectSource, frameIdx);
+
+    const frameSource: HTMLVideoElement | HTMLCanvasElement =
+      this.frameReadbackOpaque && inspectSource instanceof HTMLCanvasElement
+        ? inspectSource
+        : rawSource;
 
     const tSec = perfNow / 1000;
     const tsMs = Math.max(this.lastTimestampMs + 1, Math.round(perfNow));
@@ -1120,12 +1348,14 @@ export class WebcamTracker {
           : true);
 
     const detectStartMs = performance.now();
+    let anyDetectError = false;
 
     let faceResult = null;
     if (options.faceEnabled && this.faceLandmarker) {
       try {
         faceResult = this.faceLandmarker.detectForVideo(frameSource, tsMs);
       } catch (err) {
+        anyDetectError = true;
         addLog(
           'error',
           'Tracker',
@@ -1142,6 +1372,7 @@ export class WebcamTracker {
       try {
         handResult = this.handLandmarker.detectForVideo(frameSource, tsMs);
       } catch (err) {
+        anyDetectError = true;
         addLog(
           'error',
           'Tracker',
@@ -1158,6 +1389,7 @@ export class WebcamTracker {
       try {
         poseResult = this.poseLandmarker.detectForVideo(frameSource, tsMs);
       } catch (err) {
+        anyDetectError = true;
         addLog(
           'error',
           'Tracker',
@@ -1172,6 +1404,29 @@ export class WebcamTracker {
     const detectElapsed = performance.now() - detectStartMs;
     this.avgDetectMs =
       this.avgDetectMs === 0 ? detectElapsed : this.avgDetectMs * 0.85 + detectElapsed * 0.15;
+
+    const gotAnyDetection = Boolean(
+      faceResult?.faceLandmarks?.length ||
+        handResult?.landmarks?.length ||
+        poseResult?.landmarks?.length,
+    );
+    if (gotAnyDetection) {
+      this.zeroDetectionFrames = 0;
+    } else if (
+      this.activeDelegate === 'GPU' &&
+      !this.switchingDelegate &&
+      (anyDetectError ||
+        (this.liveFrameConfirmed &&
+          !this.loggedFirstFace &&
+          !this.loggedFirstHand &&
+          !this.loggedFirstBody &&
+          (options.faceEnabled || options.handsEnabled || poseWanted)))
+    ) {
+      this.zeroDetectionFrames++;
+      if (anyDetectError || this.zeroDetectionFrames >= 45) {
+        void this.fallbackToCpuDelegate();
+      }
+    }
 
     // 1. Face & Expressions
     if (faceResult && faceResult.faceLandmarks.length > 0) {
@@ -1562,6 +1817,12 @@ export class WebcamTracker {
 
     // Hard block: never draw video frames onto previewCanvas when cameraDisplayBlocked is true
     if (previewCanvas && !options.cameraDisplayBlocked) {
+      if (srcW > 0 && srcH > 0) {
+        const targetH = Math.max(1, Math.round((previewCanvas.width * srcH) / srcW));
+        if (previewCanvas.height !== targetH) {
+          previewCanvas.height = targetH;
+        }
+      }
       const ctx = previewCanvas.getContext('2d');
       if (ctx) {
         const w = previewCanvas.width;
@@ -1572,7 +1833,9 @@ export class WebcamTracker {
           ctx.translate(w, 0);
           ctx.scale(-1, 1);
         }
-        ctx.drawImage(frameSource, 0, 0, w, h);
+        if (this.frameReadbackOpaque) {
+          ctx.drawImage(frameSource, 0, 0, w, h);
+        }
 
         if (this.lastPoseLandmarks) {
           const pLm = this.lastPoseLandmarks;

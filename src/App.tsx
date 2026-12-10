@@ -218,6 +218,7 @@ function StudioApp() {
   const webcamTrackerRef = useRef<WebcamTracker | null>(null);
   const videoElRef = useRef<HTMLVideoElement | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [webcamStream, setWebcamStream] = useState<MediaStream | null>(null);
   const [webcamStatus, setWebcamStatus] = useState<string | null>(null);
   const [webcamError, setWebcamError] = useState<string | null>(null);
   const [cameras, setCameras] = useState<MediaDeviceInfo[]>([]);
@@ -225,6 +226,19 @@ function StudioApp() {
   const [cameraSwitchNonce, setCameraSwitchNonce] = useState(0);
   const [cameraFullscreen, setCameraFullscreen] = useState(false);
   const selectedCameraIdRef = useRef<string>('');
+
+  const bindPreviewVideo = useCallback(
+    (el: HTMLVideoElement | null) => {
+      if (!el) return;
+      if (webcamStream && el.srcObject !== webcamStream) {
+        el.srcObject = webcamStream;
+        void el.play().catch(() => {});
+      } else if (!webcamStream && el.srcObject) {
+        el.srcObject = null;
+      }
+    },
+    [webcamStream],
+  );
 
   // Microphone Lip-Sync refs
   const micTrackerRef = useRef<MicLipSyncTracker | null>(null);
@@ -529,8 +543,10 @@ function StudioApp() {
         await tracker.startCamera(videoEl, selectedCameraIdRef.current || undefined);
         if (cancelled || trackingSettingsRef.current.cameraHardBlocked) {
           tracker.stopCamera();
+          setWebcamStream(null);
           return;
         }
+        setWebcamStream(tracker.getStream());
 
         try {
           const devices = await navigator.mediaDevices.enumerateDevices();
@@ -549,6 +565,7 @@ function StudioApp() {
         });
         if (cancelled || trackingSettingsRef.current.cameraHardBlocked) {
           tracker.stopCamera();
+          setWebcamStream(null);
           return;
         }
 
@@ -579,6 +596,7 @@ function StudioApp() {
             err instanceof Error ? err.message : 'Unable to start webcam tracking.';
           addLog('error', 'Camera', 'Webcam tracking failed to start', message);
           setWebcamError(message);
+          setWebcamStream(null);
           setWebcamStatus(null);
           setTrackingMode('idle');
         }
@@ -590,6 +608,7 @@ function StudioApp() {
     return () => {
       cancelled = true;
       cancelAnimationFrame(raf);
+      setWebcamStream(null);
       webcamTrackerRef.current?.stopCamera();
     };
   }, [trackingMode, cameraSwitchNonce]);
@@ -1321,7 +1340,8 @@ function StudioApp() {
         autoPlay
         playsInline
         muted
-        className="pointer-events-none fixed bottom-0 right-0 w-8 h-6 opacity-[0.005]"
+        aria-hidden="true"
+        className="pointer-events-none fixed bottom-0 right-0 w-16 h-12 opacity-[0.02]"
       />
 
       {/* Desktop Window Title Bar (active only inside Tauri runtime) */}
@@ -1584,12 +1604,23 @@ function StudioApp() {
                     </IconButton>
                   </div>
                 </div>
-                <canvas
-                  ref={previewCanvasRef}
-                  width={320}
-                  height={240}
-                  className="w-full h-auto block bg-subtle grayscale contrast-[1.08]"
-                />
+                <div className="relative w-full bg-subtle overflow-hidden">
+                  <video
+                    ref={bindPreviewVideo}
+                    autoPlay
+                    playsInline
+                    muted
+                    className={`w-full h-auto block object-cover grayscale contrast-[1.08] ${
+                      trackingSettings.mirror ? '-scale-x-100' : ''
+                    }`}
+                  />
+                  <canvas
+                    ref={previewCanvasRef}
+                    width={320}
+                    height={180}
+                    className="pointer-events-none absolute inset-0 w-full h-full block grayscale contrast-[1.08]"
+                  />
+                </div>
               </div>
             )}
 
@@ -1630,12 +1661,23 @@ function StudioApp() {
                   </div>
                 </div>
                 <div className="flex-1 min-h-0 flex items-center justify-center p-4 sm:p-6 bg-canvas">
-                  <canvas
-                    ref={previewCanvasRef}
-                    width={960}
-                    height={720}
-                    className="max-w-full max-h-full rounded-xl border border-line bg-subtle object-contain grayscale contrast-[1.08]"
-                  />
+                  <div className="relative max-w-full max-h-full rounded-xl border border-line bg-subtle overflow-hidden">
+                    <video
+                      ref={bindPreviewVideo}
+                      autoPlay
+                      playsInline
+                      muted
+                      className={`max-w-full max-h-[calc(100vh-7rem)] w-auto h-auto block object-contain grayscale contrast-[1.08] ${
+                        trackingSettings.mirror ? '-scale-x-100' : ''
+                      }`}
+                    />
+                    <canvas
+                      ref={previewCanvasRef}
+                      width={960}
+                      height={540}
+                      className="pointer-events-none absolute inset-0 w-full h-full block object-contain grayscale contrast-[1.08]"
+                    />
+                  </div>
                 </div>
               </div>
             )}
