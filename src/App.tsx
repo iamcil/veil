@@ -74,6 +74,15 @@ import {
   ObsStateSnapshot,
   ObsSyncMessage,
 } from './lib/obsSync';
+import {
+  GlobalHotkeyActionId,
+  GlobalHotkeysConfig,
+  GlobalHotkeyStatus,
+  loadGlobalHotkeysConfig,
+  saveGlobalHotkeysConfig,
+  syncGlobalHotkeys,
+  unregisterAllGlobalHotkeys,
+} from './lib/globalHotkeys';
 
 function match2dLayerKey(fileName: string): Vtuber2dLayerKey {
   const n = fileName.toLowerCase();
@@ -129,6 +138,17 @@ function StudioApp() {
     initialPrefs.advancedSection,
   );
   const [keybindsOpen, setKeybindsOpen] = useState(false);
+  const [globalHotkeys, setGlobalHotkeys] = useState<GlobalHotkeysConfig>(() =>
+    loadGlobalHotkeysConfig(),
+  );
+  const [hotkeyStatuses, setHotkeyStatuses] = useState<
+    Partial<Record<GlobalHotkeyActionId, GlobalHotkeyStatus>>
+  >({});
+  const [hotkeyRecording, setHotkeyRecording] = useState(false);
+  const hotkeyRecordingRef = useRef(false);
+  useEffect(() => {
+    hotkeyRecordingRef.current = hotkeyRecording;
+  }, [hotkeyRecording]);
   const [tauriDraggingFile, setTauriDraggingFile] = useState(false);
   const [obsWindowOpen, setObsWindowOpen] = useState(false);
   const [obsCleanStage, setObsCleanStage] = useState(false);
@@ -992,6 +1012,7 @@ function StudioApp() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (hotkeyRecordingRef.current) return;
       const target = e.target as HTMLElement | null;
       const inInput =
         target?.tagName === 'INPUT' ||
@@ -1200,6 +1221,81 @@ function StudioApp() {
       setObsCleanStage((v) => !v);
     }
   }, [isTauri, obsWindowOpen]);
+
+  // Persist global hotkey bindings
+  useEffect(() => {
+    saveGlobalHotkeysConfig(globalHotkeys);
+  }, [globalHotkeys]);
+
+  // Latest studio action handler for global OS hotkeys
+  const handleGlobalHotkeyActionRef = useRef<(actionId: GlobalHotkeyActionId) => void>(() => {});
+  useEffect(() => {
+    handleGlobalHotkeyActionRef.current = (actionId: GlobalHotkeyActionId) => {
+      const moodMap: Partial<Record<GlobalHotkeyActionId, string>> = {
+        moodHappy: 'happy',
+        moodAngry: 'angry',
+        moodSad: 'sad',
+        moodSurprised: 'surprised',
+        moodRelaxed: 'relaxed',
+      };
+      const mood = moodMap[actionId];
+      if (mood) {
+        setManualExpressions((prev) => {
+          const nextActive = (prev[mood] ?? 0) < 0.5;
+          return nextActive ? { [mood]: 1 } : {};
+        });
+        return;
+      }
+
+      switch (actionId) {
+        case 'clearMoods':
+          setManualExpressions({});
+          break;
+        case 'resetCamera':
+          setCameraPresetRequest({ preset: 'bust', nonce: Date.now() });
+          break;
+        case 'toggleCameraBlock':
+          handleToggleCameraHardBlocked();
+          break;
+        case 'toggleMicLipSync':
+          setTrackingSettings((prev) => ({
+            ...prev,
+            micLipSyncEnabled: !prev.micLipSyncEnabled,
+          }));
+          break;
+        case 'toggleObsOutput':
+          void handleToggleObsOutput();
+          break;
+      }
+    };
+  }, [handleToggleCameraHardBlocked, handleToggleObsOutput]);
+
+  // Register global hotkeys in Tauri desktop runtime
+  useEffect(() => {
+    if (!isTauri) return undefined;
+
+    let cancelled = false;
+
+    const applyHotkeys = async () => {
+      if (hotkeyRecording) {
+        await unregisterAllGlobalHotkeys();
+        return;
+      }
+      const statuses = await syncGlobalHotkeys(globalHotkeys, (actionId) => {
+        handleGlobalHotkeyActionRef.current(actionId);
+      });
+      if (!cancelled) {
+        setHotkeyStatuses(statuses);
+      }
+    };
+
+    void applyHotkeys();
+
+    return () => {
+      cancelled = true;
+      void unregisterAllGlobalHotkeys();
+    };
+  }, [isTauri, globalHotkeys, hotkeyRecording]);
 
   const obsOutputActive = isTauri ? obsWindowOpen : obsCleanStage;
   const cleanStageMode = !isTauri && obsCleanStage;
@@ -1634,6 +1730,11 @@ function StudioApp() {
         onClose={() => setKeybindsOpen(false)}
         zoom={uiZoom}
         onZoomChange={setUiZoom}
+        isTauri={isTauri}
+        globalHotkeys={globalHotkeys}
+        hotkeyStatuses={hotkeyStatuses}
+        onChangeGlobalHotkeys={setGlobalHotkeys}
+        onRecordingChange={setHotkeyRecording}
       />
     </div>
   );
