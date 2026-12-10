@@ -17,6 +17,21 @@ import {
 } from '../types/vtuber';
 import { addLog } from '../lib/logger';
 
+interface WebCodecsVideoFrame {
+  readonly codedWidth: number;
+  readonly codedHeight: number;
+  readonly displayWidth: number;
+  readonly displayHeight: number;
+  readonly format?: string | null;
+  close(): void;
+}
+
+interface TrackProcessorConstructor {
+  new (init: { track: MediaStreamTrack }): {
+    readable: ReadableStream<WebCodecsVideoFrame>;
+  };
+}
+
 const FACE_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 const HAND_MODEL_URL =
@@ -471,7 +486,13 @@ export class WebcamTracker {
   private loggedFirstFace = false;
   private loggedFirstHand = false;
   private loggedFirstBody = false;
-  private loggedFirstVideoFrame = false;
+  private liveFrameConfirmed = false;
+  private trackProbeStarted = false;
+  private usingTrackProcessor = false;
+  private trackProcessorStop: (() => void) | null = null;
+  private frameCanvas: HTMLCanvasElement | null = null;
+  private frameCanvasReady = false;
+  private frameCanvasUpdated = false;
   private loggedStaticCurrentTime = false;
   private stalledTicks = 0;
   private sameTimeTicks = 0;
@@ -742,7 +763,11 @@ export class WebcamTracker {
     this.loggedFirstFace = false;
     this.loggedFirstHand = false;
     this.loggedFirstBody = false;
-    this.loggedFirstVideoFrame = false;
+    this.liveFrameConfirmed = false;
+    this.trackProbeStarted = false;
+    this.usingTrackProcessor = false;
+    this.frameCanvasReady = false;
+    this.frameCanvasUpdated = false;
     this.loggedStaticCurrentTime = false;
     this.stalledTicks = 0;
     this.sameTimeTicks = 0;
@@ -772,6 +797,8 @@ export class WebcamTracker {
   }
 
   stopCamera(): void {
+    this.trackProcessorStop?.();
+    this.trackProcessorStop = null;
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop());
       this.stream = null;
@@ -784,7 +811,11 @@ export class WebcamTracker {
     this.lastVideoTime = -1;
     this.frameIndex = 0;
     this.avgDetectMs = 0;
-    this.loggedFirstVideoFrame = false;
+    this.liveFrameConfirmed = false;
+    this.trackProbeStarted = false;
+    this.usingTrackProcessor = false;
+    this.frameCanvasReady = false;
+    this.frameCanvasUpdated = false;
     this.loggedStaticCurrentTime = false;
     this.stalledTicks = 0;
     this.sameTimeTicks = 0;
@@ -797,52 +828,193 @@ export class WebcamTracker {
     this.lastBodyDetectedAt = 0;
   }
 
-  private inspectFirstVideoFrame(video: HTMLVideoElement): void {
-    if (this.loggedFirstVideoFrame) return;
-    this.loggedFirstVideoFrame = true;
+  private sampleCanvasSource(source: CanvasImageSource): {
+    minLuma: number;
+    maxLuma: number;
+    avgR: number;
+    avgG: number;
+    avgB: number;
+    avgA: number;
+  } | null {
+    if (!this.probeCanvas) {
+      this.probeCanvas = document.createElement('canvas');
+      this.probeCanvas.width = 8;
+      this.probeCanvas.height = 8;
+    }
+    const pCtx = this.probeCanvas.getContext('2d');
+    if (!pCtx) return null;
+    pCtx.clearRect(0, 0, 8, 8);
+    pCtx.drawImage(source, 0, 0, 8, 8);
+    const data = pCtx.getImageData(0, 0, 8, 8).data;
+    let minLuma = 255;
+    let maxLuma = 0;
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    let sumA = 0;
+    const pixels = data.length / 4;
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const a = data[i + 3];
+      sumR += r;
+      sumG += g;
+      sumB += b;
+      sumA += a;
+      const luma = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+      if (luma < minLuma) minLuma = luma;
+      if (luma > maxLuma) maxLuma = luma;
+    }
+    return {
+      minLuma,
+      maxLuma,
+      avgR: Math.round(sumR / pixels),
+      avgG: Math.round(sumG / pixels),
+      avgB: Math.round(sumB / pixels),
+      avgA: Math.round(sumA / pixels),
+    };
+  }
+
+  private async probeOrSwitchTrackProcessor(): Promise<void> {
+    if (this.trackProbeStarted || !this.stream) return;
+    this.trackProbeStarted = true;
+
+    const TrackProcessor = (
+      window as unknown as { MediaStreamTrackProcessor?: TrackProcessorConstructor }
+    ).MediaStreamTrackProcessor;
+    if (!TrackProcessor) {
+      addLog(
+        'info',
+        'Camera',
+        'MediaStreamTrackProcessor unavailable in this WebView; continuing HTMLVideoElement probes.',
+      );
+      return;
+    }
+
+    const baseTrack = this.stream.getVideoTracks()[0];
+    if (!baseTrack) return;
+
+    let clonedTrack: MediaStreamTrack | null = null;
+    let reader: ReadableStreamDefaultReader<WebCodecsVideoFrame> | null = null;
+    let stopped = false;
+
+    const cleanup = () => {
+      if (stopped) return;
+      stopped = true;
+      void reader?.cancel().catch(() => {});
+      clonedTrack?.stop();
+    };
+    this.trackProcessorStop = cleanup;
+
     try {
-      if (!this.probeCanvas) {
-        this.probeCanvas = document.createElement('canvas');
-        this.probeCanvas.width = 8;
-        this.probeCanvas.height = 8;
+      clonedTrack = baseTrack.clone();
+      const processor = new TrackProcessor({ track: clonedTrack });
+      reader = processor.readable.getReader();
+
+      let checked = 0;
+      let lastSummary = 'none';
+      while (!stopped) {
+        const { value: vf, done } = await reader.read();
+        if (done || !vf) break;
+        try {
+          if (!this.usingTrackProcessor) {
+            checked++;
+            const stats = this.sampleCanvasSource(vf as unknown as CanvasImageSource);
+            if (stats) {
+              lastSummary = `rgba(${stats.avgR},${stats.avgG},${stats.avgB},${stats.avgA}) luma=${stats.minLuma}..${stats.maxLuma}, format=${vf.format ?? 'unknown'}, coded=${vf.codedWidth}×${vf.codedHeight}`;
+              if (stats.maxLuma - stats.minLuma > 2 && stats.avgA > 0) {
+                this.usingTrackProcessor = true;
+                this.liveFrameConfirmed = true;
+                addLog(
+                  'success',
+                  'Camera',
+                  `WebCodecs VideoFrame live (${vf.displayWidth}×${vf.displayHeight}, format=${vf.format ?? 'unknown'}, luma ${stats.minLuma}..${stats.maxLuma}) — bypassing HTMLVideoElement compositing.`,
+                );
+              } else if (checked >= 12) {
+                addLog(
+                  'warn',
+                  'Camera',
+                  `WebCodecs VideoFrame also uniform across ${checked} frames`,
+                  `${lastSummary} | Upstream GStreamer/PipeWire/libcamera source is producing flat pixels.`,
+                );
+                cleanup();
+                break;
+              }
+            } else if (checked >= 12) {
+              cleanup();
+              break;
+            }
+          }
+
+          if (this.usingTrackProcessor && !stopped) {
+            const w = vf.displayWidth || vf.codedWidth || 640;
+            const h = vf.displayHeight || vf.codedHeight || 480;
+            if (!this.frameCanvas) {
+              this.frameCanvas = document.createElement('canvas');
+            }
+            if (this.frameCanvas.width !== w || this.frameCanvas.height !== h) {
+              this.frameCanvas.width = w;
+              this.frameCanvas.height = h;
+            }
+            const fCtx = this.frameCanvas.getContext('2d');
+            if (fCtx) {
+              fCtx.drawImage(vf as unknown as CanvasImageSource, 0, 0, w, h);
+              this.frameCanvasReady = true;
+              this.frameCanvasUpdated = true;
+            }
+          }
+        } finally {
+          vf.close();
+        }
       }
-      const pCtx = this.probeCanvas.getContext('2d');
-      if (!pCtx) return;
-      pCtx.drawImage(video, 0, 0, 8, 8);
-      const data = pCtx.getImageData(0, 0, 8, 8).data;
-      let minLuma = 255;
-      let maxLuma = 0;
-      let sumR = 0;
-      let sumG = 0;
-      let sumB = 0;
-      const pixels = data.length / 4;
-      for (let i = 0; i < data.length; i += 4) {
-        const r = data[i];
-        const g = data[i + 1];
-        const b = data[i + 2];
-        sumR += r;
-        sumG += g;
-        sumB += b;
-        const luma = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
-        if (luma < minLuma) minLuma = luma;
-        if (luma > maxLuma) maxLuma = luma;
-      }
-      if (maxLuma - minLuma <= 2) {
-        const avgR = Math.round(sumR / pixels);
-        const avgG = Math.round(sumG / pixels);
-        const avgB = Math.round(sumB / pixels);
-        addLog(
-          'warn',
-          'Camera',
-          `First video frame (${video.videoWidth}×${video.videoHeight}) is uniform solid color rgb(${avgR},${avgG},${avgB})`,
-          'GStreamer/PipeWire delivered a flat frame. Check camera device selection in Advanced or PipeWire/libcamera permissions.',
-        );
-      } else {
+    } catch (err) {
+      addLog(
+        'info',
+        'Camera',
+        'WebCodecs VideoFrame probe ended',
+        err instanceof Error ? err.message : String(err),
+      );
+      cleanup();
+    }
+  }
+
+  private inspectVideoFrames(video: HTMLVideoElement, source: CanvasImageSource, frameIdx: number): void {
+    if (this.liveFrameConfirmed) return;
+    const shouldInspect =
+      frameIdx === 0 ||
+      frameIdx === 15 ||
+      frameIdx === 45 ||
+      frameIdx === 90 ||
+      (frameIdx > 90 && frameIdx % 150 === 0);
+    if (!shouldInspect) return;
+
+    try {
+      const stats = this.sampleCanvasSource(source);
+      if (!stats) return;
+      if (stats.maxLuma - stats.minLuma > 2 && stats.avgA > 0) {
+        this.liveFrameConfirmed = true;
         addLog(
           'success',
           'Camera',
-          `Live video frames flowing (${video.videoWidth}×${video.videoHeight}, luma ${minLuma}..${maxLuma}).`,
+          `Live video frames flowing (${video.videoWidth}×${video.videoHeight}, rgba(${stats.avgR},${stats.avgG},${stats.avgB},${stats.avgA}), luma ${stats.minLuma}..${stats.maxLuma} at frame #${frameIdx}).`,
         );
+      } else {
+        const hint =
+          stats.avgA === 0
+            ? 'Canvas drawImage(video) emitted transparent alpha=0 pixels (WebKitGTK DMA-BUF/compositor readback blocked).'
+            : frameIdx === 0
+              ? 'Checking follow-up frames for camera sensor warm-up vs WebKitGTK DMA-BUF / PipeWire pipeline.'
+              : 'Still flat after warm-up; check WEBKIT_DMABUF_RENDERER_FORCE_SHM=1 / WEBKIT_DISABLE_DMABUF_RENDERER=1 or PipeWire/libcamera camera feed.';
+        addLog(
+          'warn',
+          'Camera',
+          `Video frame #${frameIdx} (${video.videoWidth}×${video.videoHeight}) is uniform rgba(${stats.avgR},${stats.avgG},${stats.avgB},${stats.avgA})`,
+          hint,
+        );
+        if (frameIdx >= 15 && !this.trackProbeStarted) {
+          void this.probeOrSwitchTrackProcessor();
+        }
       }
     } catch (err) {
       addLog(
@@ -886,7 +1058,9 @@ export class WebcamTracker {
     this.stalledTicks = 0;
 
     const perfNow = performance.now();
-    if (video.currentTime === this.lastVideoTime) {
+    if (this.usingTrackProcessor && this.frameCanvasReady && this.frameCanvasUpdated) {
+      this.frameCanvasUpdated = false;
+    } else if (video.currentTime === this.lastVideoTime) {
       this.sameTimeTicks++;
       const track = this.stream?.getVideoTracks()[0];
       if (this.sameTimeTicks >= 3 && !video.paused && track?.readyState === 'live') {
@@ -909,14 +1083,19 @@ export class WebcamTracker {
       this.lastVideoTime = video.currentTime;
     }
 
-    this.inspectFirstVideoFrame(video);
+    const frameSource: HTMLVideoElement | HTMLCanvasElement =
+      this.usingTrackProcessor && this.frameCanvasReady && this.frameCanvas
+        ? this.frameCanvas
+        : video;
+
+    const frameIdx = this.frameIndex++;
+    this.inspectVideoFrames(video, frameSource, frameIdx);
 
     const tSec = perfNow / 1000;
     const tsMs = Math.max(this.lastTimestampMs + 1, Math.round(perfNow));
     this.lastTimestampMs = tsMs;
     outFrame.timestamp = perfNow;
 
-    const frameIdx = this.frameIndex++;
     const smoothNorm = THREE.MathUtils.clamp(options.smoothing ?? 0.35, 0.05, 0.9);
     const minCutoff = THREE.MathUtils.lerp(2.6, 0.7, smoothNorm);
     const beta = THREE.MathUtils.lerp(0.14, 0.025, smoothNorm);
@@ -945,7 +1124,7 @@ export class WebcamTracker {
     let faceResult = null;
     if (options.faceEnabled && this.faceLandmarker) {
       try {
-        faceResult = this.faceLandmarker.detectForVideo(video, tsMs);
+        faceResult = this.faceLandmarker.detectForVideo(frameSource, tsMs);
       } catch (err) {
         addLog(
           'error',
@@ -961,7 +1140,7 @@ export class WebcamTracker {
     let handResult = null;
     if (runHandsThisFrame && this.handLandmarker) {
       try {
-        handResult = this.handLandmarker.detectForVideo(video, tsMs);
+        handResult = this.handLandmarker.detectForVideo(frameSource, tsMs);
       } catch (err) {
         addLog(
           'error',
@@ -977,7 +1156,7 @@ export class WebcamTracker {
     let poseResult = null;
     if (runPoseThisFrame && this.poseLandmarker) {
       try {
-        poseResult = this.poseLandmarker.detectForVideo(video, tsMs);
+        poseResult = this.poseLandmarker.detectForVideo(frameSource, tsMs);
       } catch (err) {
         addLog(
           'error',
@@ -1393,9 +1572,7 @@ export class WebcamTracker {
           ctx.translate(w, 0);
           ctx.scale(-1, 1);
         }
-        ctx.filter = 'grayscale(100%) contrast(1.08)';
-        ctx.drawImage(video, 0, 0, w, h);
-        ctx.filter = 'none';
+        ctx.drawImage(frameSource, 0, 0, w, h);
 
         if (this.lastPoseLandmarks) {
           const pLm = this.lastPoseLandmarks;

@@ -157,14 +157,20 @@ pub fn run() {
     let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
     let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "none".into());
     let display = std::env::var("DISPLAY").unwrap_or_else(|_| "none".into());
+    let gdk_backend = std::env::var("GDK_BACKEND").unwrap_or_else(|_| "auto".into());
+    let dmabuf_off = std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").unwrap_or_else(|_| "0".into());
+    let dmabuf_shm = std::env::var("WEBKIT_DMABUF_RENDERER_FORCE_SHM").unwrap_or_else(|_| "0".into());
     eprintln!(
-        "[veil] [INFO] [Runtime] Starting Veil v{} on {} (debug={}, session={}, wayland={}, x11={})",
+        "[veil] [INFO] [Runtime] Starting Veil v{} on {} (debug={}, session={}, wayland={}, x11={}, gdk={}, dmabuf_off={}, dmabuf_shm={})",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         cfg!(debug_assertions),
         session_type,
         wayland,
-        display
+        display,
+        gdk_backend,
+        dmabuf_off,
+        dmabuf_shm
     );
 
     tauri::Builder::default()

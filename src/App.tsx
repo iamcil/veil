@@ -595,35 +595,39 @@ function StudioApp() {
   }, [trackingMode, cameraSwitchNonce]);
 
   const handleToggleCameraDisplayBlocked = useCallback(() => {
-    setTrackingSettings((prev) => {
-      const nextBlocked = !prev.cameraDisplayBlocked;
-      if (nextBlocked) {
-        setCameraFullscreen(false);
-      }
-      addLog(
-        'info',
-        'Camera',
-        nextBlocked ? 'Camera display blocked.' : 'Camera display unblocked.',
-      );
-      return { ...prev, cameraDisplayBlocked: nextBlocked };
-    });
+    const nextBlocked = !trackingSettingsRef.current.cameraDisplayBlocked;
+    trackingSettingsRef.current = {
+      ...trackingSettingsRef.current,
+      cameraDisplayBlocked: nextBlocked,
+    };
+    setTrackingSettings((prev) => ({ ...prev, cameraDisplayBlocked: nextBlocked }));
+    if (nextBlocked) {
+      setCameraFullscreen(false);
+    }
+    addLog(
+      'info',
+      'Camera',
+      nextBlocked ? 'Camera display blocked.' : 'Camera display unblocked.',
+    );
   }, []);
 
   const handleToggleCameraHardBlocked = useCallback(() => {
-    setTrackingSettings((prev) => {
-      const nextHardBlocked = !prev.cameraHardBlocked;
-      if (nextHardBlocked) {
-        webcamTrackerRef.current?.stopCamera();
-        setCameraFullscreen(false);
-        setWebcamStatus(null);
-        setWebcamError(null);
-        setTrackingMode((m) => (m === 'webcam' ? 'idle' : m));
-        addLog('info', 'Camera', 'Camera completely blocked from being used.');
-      } else {
-        addLog('info', 'Camera', 'Camera usage unblocked.');
-      }
-      return { ...prev, cameraHardBlocked: nextHardBlocked };
-    });
+    const nextHardBlocked = !trackingSettingsRef.current.cameraHardBlocked;
+    trackingSettingsRef.current = {
+      ...trackingSettingsRef.current,
+      cameraHardBlocked: nextHardBlocked,
+    };
+    setTrackingSettings((prev) => ({ ...prev, cameraHardBlocked: nextHardBlocked }));
+    if (nextHardBlocked) {
+      webcamTrackerRef.current?.stopCamera();
+      setCameraFullscreen(false);
+      setWebcamStatus(null);
+      setWebcamError(null);
+      setTrackingMode((m) => (m === 'webcam' ? 'idle' : m));
+      addLog('info', 'Camera', 'Camera completely blocked from being used.');
+    } else {
+      addLog('info', 'Camera', 'Camera usage unblocked.');
+    }
   }, []);
 
   const handleSelectCameraId = useCallback(
@@ -1317,7 +1321,7 @@ function StudioApp() {
         autoPlay
         playsInline
         muted
-        className="pointer-events-none fixed bottom-0 right-0 w-px h-px opacity-[0.01]"
+        className="pointer-events-none fixed bottom-0 right-0 w-8 h-6 opacity-[0.005]"
       />
 
       {/* Desktop Window Title Bar (active only inside Tauri runtime) */}
@@ -1584,7 +1588,7 @@ function StudioApp() {
                   ref={previewCanvasRef}
                   width={320}
                   height={240}
-                  className="w-full h-auto block bg-subtle"
+                  className="w-full h-auto block bg-subtle grayscale contrast-[1.08]"
                 />
               </div>
             )}
@@ -1630,7 +1634,7 @@ function StudioApp() {
                     ref={previewCanvasRef}
                     width={960}
                     height={720}
-                    className="max-w-full max-h-full rounded-xl border border-line bg-subtle object-contain"
+                    className="max-w-full max-h-full rounded-xl border border-line bg-subtle object-contain grayscale contrast-[1.08]"
                   />
                 </div>
               </div>
