@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   CameraOff,
+  Cast,
   Eye,
   EyeOff,
   Keyboard,
@@ -19,6 +20,7 @@ import { StudioSidebar } from './components/StudioSidebar';
 import { ModeSelector } from './components/ModeSelector';
 import { KeybindsModal } from './components/KeybindsModal';
 import { TauriTitleBar } from './components/TauriTitleBar';
+import { ObsOutputView } from './components/ObsOutputView';
 import {
   AdvancedSection,
   BridgeState,
@@ -58,7 +60,20 @@ import {
   saveStudioPrefs,
   saveVrmAsset,
 } from './lib/storage';
-import { pickFilesNative, readFileFromPath, subscribeDragDrop } from './lib/tauri';
+import {
+  closeObsOutputWindow,
+  isObsOutputWindowOpen,
+  isTauriRuntime,
+  openObsOutputWindow,
+  pickFilesNative,
+  readFileFromPath,
+  subscribeDragDrop,
+} from './lib/tauri';
+import {
+  createObsBroadcastChannel,
+  ObsStateSnapshot,
+  ObsSyncMessage,
+} from './lib/obsSync';
 
 function match2dLayerKey(fileName: string): Vtuber2dLayerKey {
   const n = fileName.toLowerCase();
@@ -93,9 +108,18 @@ function readInitialZoom(): number {
   return 1;
 }
 
-export function App() {
+function readInitialObsTransparent(): boolean {
+  try {
+    return localStorage.getItem('veil_obs_transparent') !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+function StudioApp() {
   const [initialPrefs] = useState(() => loadStudioPrefs());
   const [assetsHydrated, setAssetsHydrated] = useState(false);
+  const [isTauri] = useState(() => isTauriRuntime());
 
   const [studioMode, setStudioMode] = useState<StudioMode>(initialPrefs.studioMode);
   const [uiZoom, setUiZoom] = useState<number>(readInitialZoom);
@@ -106,6 +130,11 @@ export function App() {
   );
   const [keybindsOpen, setKeybindsOpen] = useState(false);
   const [tauriDraggingFile, setTauriDraggingFile] = useState(false);
+  const [obsWindowOpen, setObsWindowOpen] = useState(false);
+  const [obsCleanStage, setObsCleanStage] = useState(false);
+  const [obsTransparent, setObsTransparent] = useState<boolean>(readInitialObsTransparent);
+  const [assetsVersion, setAssetsVersion] = useState(0);
+  const obsChannelRef = useRef<BroadcastChannel | null>(null);
   const studioModeRef = useRef<StudioMode>(studioMode);
   useEffect(() => {
     studioModeRef.current = studioMode;
@@ -204,6 +233,14 @@ export function App() {
       // Ignore storage errors
     }
   }, [uiZoom]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('veil_obs_transparent', String(obsTransparent));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [obsTransparent]);
 
   // Hydrate stored VRM avatars, 2D layers, and PNG sprites from IndexedDB on mount
   useEffect(() => {
@@ -595,7 +632,9 @@ export function App() {
     try {
       const rig = await loadVrmFromFile(file);
       rigsMapRef.current.set(rig.id, rig);
-      void saveVrmAsset(rig.id, file.name, file);
+      void saveVrmAsset(rig.id, file.name, file).then(() => {
+        setAssetsVersion((v) => v + 1);
+      });
       setAvatars((prev) => [...prev, rig.meta]);
       setActiveAvatarId(rig.id);
       setActiveRig(rig);
@@ -619,7 +658,9 @@ export function App() {
         rigsMapRef.current.delete(id);
         addLog('info', 'VRM', `Removed "${rig.meta.name}" from stage.`);
       }
-      void deleteVrmAsset(id);
+      void deleteVrmAsset(id).then(() => {
+        setAssetsVersion((v) => v + 1);
+      });
       setAvatars((prev) => {
         const next = prev.filter((a) => a.id !== id);
         if (activeAvatarId === id) {
@@ -637,7 +678,9 @@ export function App() {
   const handleUpload2dLayer = useCallback((key: Vtuber2dLayerKey, file: File) => {
     const url = URL.createObjectURL(file);
     objectUrlsRef.current.add(url);
-    void save2dLayerAsset(key, file.name, file);
+    void save2dLayerAsset(key, file.name, file).then(() => {
+      setAssetsVersion((v) => v + 1);
+    });
     setVtuber2dLayers((prev) => {
       const old = prev[key];
       if (old?.url && objectUrlsRef.current.has(old.url)) {
@@ -664,7 +707,9 @@ export function App() {
   );
 
   const handleClear2dLayer = useCallback((key: Vtuber2dLayerKey) => {
-    void delete2dLayerAsset(key);
+    void delete2dLayerAsset(key).then(() => {
+      setAssetsVersion((v) => v + 1);
+    });
     setVtuber2dLayers((prev) => {
       const old = prev[key];
       if (old?.url && objectUrlsRef.current.has(old.url)) {
@@ -678,7 +723,9 @@ export function App() {
   const handleUploadPngSprite = useCallback((key: PngTuberSlotKey, file: File) => {
     const url = URL.createObjectURL(file);
     objectUrlsRef.current.add(url);
-    void savePngSpriteAsset(key, file.name, file);
+    void savePngSpriteAsset(key, file.name, file).then(() => {
+      setAssetsVersion((v) => v + 1);
+    });
     setPngSprites((prev) => {
       const old = prev[key];
       if (old?.url && objectUrlsRef.current.has(old.url)) {
@@ -700,7 +747,9 @@ export function App() {
   );
 
   const handleClearPngSprite = useCallback((key: PngTuberSlotKey) => {
-    void deletePngSpriteAsset(key);
+    void deletePngSpriteAsset(key).then(() => {
+      setAssetsVersion((v) => v + 1);
+    });
     setPngSprites((prev) => {
       const old = prev[key];
       if (old?.url && objectUrlsRef.current.has(old.url)) {
@@ -967,6 +1016,7 @@ export function App() {
 
       if (e.key === 'Escape') {
         setCameraFullscreen(false);
+        setObsCleanStage(false);
         return;
       }
 
@@ -998,9 +1048,171 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  // Build current OBS state snapshot for BroadcastChannel sync
+  const obsSnapshotRef = useRef<ObsStateSnapshot>({
+    studioMode,
+    activeAvatarId,
+    trackingMode,
+    trackingSettings,
+    stageSettings,
+    vtuber2dSettings,
+    pngSettings,
+    manualExpressions,
+    obsTransparent,
+    assetsVersion,
+  });
+
+  useEffect(() => {
+    const snapshot: ObsStateSnapshot = {
+      studioMode,
+      activeAvatarId,
+      trackingMode,
+      trackingSettings,
+      stageSettings,
+      vtuber2dSettings,
+      pngSettings,
+      manualExpressions,
+      obsTransparent,
+      assetsVersion,
+    };
+    obsSnapshotRef.current = snapshot;
+    obsChannelRef.current?.postMessage({
+      type: 'state',
+      payload: snapshot,
+    } satisfies ObsSyncMessage);
+  }, [
+    studioMode,
+    activeAvatarId,
+    trackingMode,
+    trackingSettings,
+    stageSettings,
+    vtuber2dSettings,
+    pngSettings,
+    manualExpressions,
+    obsTransparent,
+    assetsVersion,
+  ]);
+
+  useEffect(() => {
+    if (!cameraPresetRequest) return;
+    obsChannelRef.current?.postMessage({
+      type: 'camera-preset',
+      payload: cameraPresetRequest,
+    } satisfies ObsSyncMessage);
+  }, [cameraPresetRequest]);
+
+  // Manage BroadcastChannel and detect existing OBS window on mount
+  useEffect(() => {
+    const channel = createObsBroadcastChannel();
+    obsChannelRef.current = channel;
+
+    if (channel) {
+      channel.onmessage = (event: MessageEvent<ObsSyncMessage>) => {
+        const msg = event.data;
+        if (msg?.type === 'obs-hello') {
+          channel.postMessage({
+            type: 'state',
+            payload: obsSnapshotRef.current,
+          } satisfies ObsSyncMessage);
+          if (isTauri) {
+            setObsWindowOpen(true);
+          }
+        }
+      };
+    }
+
+    if (isTauri) {
+      void isObsOutputWindowOpen().then((open) => {
+        setObsWindowOpen(open);
+      });
+    }
+
+    return () => {
+      channel?.close();
+      obsChannelRef.current = null;
+    };
+  }, [isTauri]);
+
+  // Poll OBS window status while open and stream live tracking frames at ~60fps
+  useEffect(() => {
+    if (!isTauri || !obsWindowOpen) return;
+
+    let cancelled = false;
+    let raf = 0;
+
+    const sendFrame = () => {
+      if (cancelled) return;
+      obsChannelRef.current?.postMessage({
+        type: 'frame',
+        payload: trackingFrameRef.current,
+      } satisfies ObsSyncMessage);
+      raf = requestAnimationFrame(sendFrame);
+    };
+    raf = requestAnimationFrame(sendFrame);
+
+    const statusTimer = window.setInterval(() => {
+      void isObsOutputWindowOpen().then((open) => {
+        if (!cancelled && !open) {
+          setObsWindowOpen(false);
+        }
+      });
+    }, 1200);
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      window.clearInterval(statusTimer);
+    };
+  }, [isTauri, obsWindowOpen]);
+
+  // Sync browser clean-stage transparent document styling
+  useEffect(() => {
+    if (!isTauri && obsCleanStage && obsTransparent) {
+      document.documentElement.classList.add('obs-mode');
+      return () => {
+        document.documentElement.classList.remove('obs-mode');
+      };
+    }
+    return undefined;
+  }, [isTauri, obsCleanStage, obsTransparent]);
+
+  const handleToggleObsOutput = useCallback(async () => {
+    if (isTauri) {
+      try {
+        if (obsWindowOpen) {
+          await closeObsOutputWindow();
+          setObsWindowOpen(false);
+          addLog('info', 'System', 'Closed OBS Studio output window.');
+        } else {
+          await openObsOutputWindow();
+          setObsWindowOpen(true);
+          addLog('success', 'System', 'Opened transparent OBS Studio output window.');
+        }
+      } catch (err) {
+        addLog(
+          'error',
+          'System',
+          'OBS output window failed',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    } else {
+      setObsCleanStage((v) => !v);
+    }
+  }, [isTauri, obsWindowOpen]);
+
+  const obsOutputActive = isTauri ? obsWindowOpen : obsCleanStage;
+  const cleanStageMode = !isTauri && obsCleanStage;
+  const stageSettingsForRender: StageSettings =
+    cleanStageMode && obsTransparent
+      ? { ...stageSettings, backdrop: 'transparent', showFloorGrid: false }
+      : stageSettings;
+
   return (
     <div
-      className="h-screen w-screen overflow-hidden flex flex-col bg-canvas"
+      className={`h-screen w-screen overflow-hidden flex flex-col ${
+        cleanStageMode && obsTransparent ? 'bg-transparent' : 'bg-canvas'
+      }`}
       style={uiZoom !== 1 ? { zoom: uiZoom } : undefined}
     >
       {/* Keep video element actively decoded offscreen when camera is permitted */}
@@ -1012,9 +1224,10 @@ export function App() {
       />
 
       {/* Desktop Window Title Bar (active only inside Tauri runtime) */}
-      <TauriTitleBar />
+      {!cleanStageMode && <TauriTitleBar />}
 
       {/* Top Bar with Always-Visible Privacy & Mic Toggles */}
+      {!cleanStageMode && (
       <header className="h-12 px-4 sm:px-5 bg-sidebar border-b border-line flex items-center justify-between gap-3 shrink-0 select-none">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="font-display text-base font-bold tracking-tight text-ink-strong whitespace-nowrap">
@@ -1069,6 +1282,23 @@ export function App() {
             )}
           </IconButton>
 
+          <IconButton
+            label={
+              isTauri
+                ? obsWindowOpen
+                  ? 'Close OBS output window'
+                  : 'Open OBS output window'
+                : obsCleanStage
+                  ? 'Exit OBS clean stage'
+                  : 'Enter OBS clean stage'
+            }
+            variant={obsOutputActive ? 'solid' : 'outline'}
+            size="md"
+            onClick={() => void handleToggleObsOutput()}
+          >
+            <Cast size={14} strokeWidth={1.75} />
+          </IconButton>
+
           <div className="w-px h-5 bg-line mx-0.5" />
 
           <IconButton
@@ -1094,6 +1324,7 @@ export function App() {
           </IconButton>
         </div>
       </header>
+      )}
 
       <input
         ref={stageVrmInputRef}
@@ -1133,19 +1364,34 @@ export function App() {
 
       {/* Workspace Row: 3D Stage + Collapsible Right Sidebar */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        <main className="relative flex-1 min-w-0 h-full overflow-hidden bg-canvas">
+        <main
+          className={`group relative flex-1 min-w-0 h-full overflow-hidden ${
+            cleanStageMode && obsTransparent ? 'bg-transparent' : 'bg-canvas'
+          }`}
+        >
+          {cleanStageMode && (
+            <button
+              type="button"
+              onClick={() => setObsCleanStage(false)}
+              className="opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute top-3 right-3 z-50 h-8 px-3 rounded-lg border border-line bg-surface-glass backdrop-blur-md font-mono text-2xs text-ink-secondary hover:text-ink-strong cursor-pointer"
+            >
+              Exit OBS Stage (Esc)
+            </button>
+          )}
+
           {studioMode === '3d' && (
             <VrmStageCanvas
               rig={activeRig}
               trackingFrameRef={trackingFrameRef}
               trackingSettings={trackingSettings}
-              stageSettings={stageSettings}
+              stageSettings={stageSettingsForRender}
               manualExpressions={manualExpressions}
               cameraPresetRequest={cameraPresetRequest}
               onDropVrmFile={handleImportVrmFile}
               vrmLoading={vrmLoading}
               onImportClick={() => void handleStageImportVrm()}
               externalDraggingFile={tauriDraggingFile}
+              isObsOutput={cleanStageMode}
             />
           )}
 
@@ -1154,7 +1400,7 @@ export function App() {
               trackingFrameRef={trackingFrameRef}
               trackingSettings={trackingSettings}
               trackingMode={trackingMode}
-              stageSettings={stageSettings}
+              stageSettings={stageSettingsForRender}
               manualExpressions={manualExpressions}
               vtuber2dLayers={vtuber2dLayers}
               vtuber2dSettings={vtuber2dSettings}
@@ -1163,6 +1409,7 @@ export function App() {
               onDropImageFiles={handleImport2dFiles}
               onImportClick={() => void handleStageImport2d()}
               externalDraggingFile={tauriDraggingFile}
+              isObsOutput={cleanStageMode}
             />
           )}
 
@@ -1172,7 +1419,7 @@ export function App() {
               trackingSettings={trackingSettings}
               trackingMode={trackingMode}
               micLevelRef={micLevelRef}
-              stageSettings={stageSettings}
+              stageSettings={stageSettingsForRender}
               manualExpressions={manualExpressions}
               pngSprites={pngSprites}
               pngSettings={pngSettings}
@@ -1181,13 +1428,15 @@ export function App() {
               onDropSpriteFiles={handleImportPngFiles}
               onImportClick={() => void handleStageImportPng()}
               externalDraggingFile={tauriDraggingFile}
+              isObsOutput={cleanStageMode}
             />
           )}
 
           {/* Minimal Framing Shortcuts when avatar/rig/sprite is on stage */}
-          {((studioMode === '3d' && activeRig) ||
-            (studioMode === '2d' && Object.values(vtuber2dLayers).some(Boolean)) ||
-            (studioMode === 'png' && Object.values(pngSprites).some(Boolean))) && (
+          {!cleanStageMode &&
+            ((studioMode === '3d' && activeRig) ||
+              (studioMode === '2d' && Object.values(vtuber2dLayers).some(Boolean)) ||
+              (studioMode === 'png' && Object.values(pngSprites).some(Boolean))) && (
             <div className="pointer-events-auto absolute top-4 left-4 z-10 inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-line bg-surface">
               {(['face', 'bust', 'full'] as CameraPreset[]).map((preset) => (
                 <button
@@ -1205,7 +1454,8 @@ export function App() {
           )}
 
           {/* Webcam PiP Monitor: ONLY rendered when display is explicitly unblocked AND camera allowed */}
-          {trackingMode === 'webcam' &&
+          {!cleanStageMode &&
+            trackingMode === 'webcam' &&
             !trackingSettings.cameraHardBlocked &&
             !trackingSettings.cameraDisplayBlocked &&
             !cameraFullscreen && (
@@ -1290,6 +1540,7 @@ export function App() {
             )}
         </main>
 
+        {!cleanStageMode && (
         <StudioSidebar
           open={sidebarOpen}
           studioMode={studioMode}
@@ -1369,7 +1620,13 @@ export function App() {
           onUploadPngSprite={handleUploadPngSprite}
           onImportPngFiles={handleImportPngFiles}
           onClearPngSprite={handleClearPngSprite}
+          isTauri={isTauri}
+          obsOutputOpen={obsOutputActive}
+          obsTransparent={obsTransparent}
+          onToggleObsOutput={() => void handleToggleObsOutput()}
+          onChangeObsTransparent={setObsTransparent}
         />
+        )}
       </div>
 
       <KeybindsModal
@@ -1380,6 +1637,15 @@ export function App() {
       />
     </div>
   );
+}
+
+export function App() {
+  const [isObsRoute] = useState(
+    () =>
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('obs') === '1',
+  );
+  return isObsRoute ? <ObsOutputView /> : <StudioApp />;
 }
 
 export default App;

@@ -120,3 +120,23 @@ export async function subscribeDragDrop(handlers: {
     }
   });
 }
+
+export async function openObsOutputWindow(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  await invoke('open_obs_window');
+  return true;
+}
+
+export async function closeObsOutputWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('close_obs_window');
+}
+
+export async function isObsOutputWindowOpen(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>('is_obs_window_open');
+  } catch {
+    return false;
+  }
+}

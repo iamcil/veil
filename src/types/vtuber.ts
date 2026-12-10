@@ -8,7 +8,7 @@ export type TrackingSourceMode = 'idle' | 'webcam' | 'demo' | 'bridge';
 
 export type CameraPreset = 'face' | 'bust' | 'full';
 
-export type StageBackdrop = 'canvas' | 'grid' | 'chroma-green' | 'chroma-blue';
+export type StageBackdrop = 'canvas' | 'grid' | 'transparent' | 'chroma-green' | 'chroma-blue';
 
 export type LightingPreset = 'studio' | 'editorial' | 'high-contrast' | 'flat';
 

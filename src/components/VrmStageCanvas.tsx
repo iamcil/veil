@@ -25,6 +25,7 @@ interface VrmStageCanvasProps {
   vrmLoading?: boolean;
   onImportClick?: () => void;
   externalDraggingFile?: boolean;
+  isObsOutput?: boolean;
 }
 
 function createContactShadowTexture(): THREE.CanvasTexture {
@@ -107,6 +108,7 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
   vrmLoading = false,
   onImportClick,
   externalDraggingFile = false,
+  isObsOutput = false,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [contextLost, setContextLost] = useState(false);
@@ -125,6 +127,7 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
   }, [trackingSettings, stageSettings, manualExpressions]);
 
   const sceneRefs = useRef<{
+    renderer: THREE.WebGLRenderer;
     scene: THREE.Scene;
     camera: THREE.PerspectiveCamera;
     controls: OrbitControls;
@@ -168,10 +171,11 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
 
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
-      alpha: false,
+      alpha: true,
       powerPreference: 'high-performance',
       preserveDrawingBuffer: true,
     });
+    renderer.setClearColor(0x000000, 0);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
@@ -278,6 +282,7 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
     }
 
     sceneRefs.current = {
+      renderer,
       scene,
       camera,
       controls,
@@ -299,26 +304,32 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
     let disposed = false;
 
     const applyStageStyle = (st: StageSettings) => {
-
-      let bgHex = 0x0a0a0a;
-      if (st.backdrop === 'chroma-green') bgHex = 0x00b140;
-      else if (st.backdrop === 'chroma-blue') bgHex = 0x0047bb;
-
-      if (!(scene.background instanceof THREE.Color)) {
-        scene.background = new THREE.Color(bgHex);
-      } else {
-        scene.background.setHex(bgHex);
-      }
-
-      if (st.backdrop === 'grid' || st.backdrop === 'canvas') {
-        if (!scene.fog || !(scene.fog instanceof THREE.FogExp2)) {
-          scene.fog = new THREE.FogExp2(bgHex, 0.09);
-        } else {
-          scene.fog.color.setHex(bgHex);
-          scene.fog.density = 0.09;
-        }
-      } else {
+      if (st.backdrop === 'transparent') {
+        scene.background = null;
         scene.fog = null;
+        renderer.setClearColor(0x000000, 0);
+      } else {
+        let bgHex = 0x0a0a0a;
+        if (st.backdrop === 'chroma-green') bgHex = 0x00b140;
+        else if (st.backdrop === 'chroma-blue') bgHex = 0x0047bb;
+
+        renderer.setClearColor(bgHex, 1);
+        if (!(scene.background instanceof THREE.Color)) {
+          scene.background = new THREE.Color(bgHex);
+        } else {
+          scene.background.setHex(bgHex);
+        }
+
+        if (st.backdrop === 'grid' || st.backdrop === 'canvas') {
+          if (!scene.fog || !(scene.fog instanceof THREE.FogExp2)) {
+            scene.fog = new THREE.FogExp2(bgHex, 0.09);
+          } else {
+            scene.fog.color.setHex(bgHex);
+            scene.fog.density = 0.09;
+          }
+        } else {
+          scene.fog = null;
+        }
       }
 
       if (sceneRefs.current?.gridHelper) {
@@ -484,27 +495,34 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
   useEffect(() => {
     const refs = sceneRefs.current;
     if (!refs) return;
-    const { scene, gridHelper, keyLight, hemiLight, rimLight } = refs;
+    const { renderer, scene, gridHelper, keyLight, hemiLight, rimLight } = refs;
 
-    let bgHex = 0x0a0a0a;
-    if (stageSettings.backdrop === 'chroma-green') bgHex = 0x00b140;
-    else if (stageSettings.backdrop === 'chroma-blue') bgHex = 0x0047bb;
-
-    if (!(scene.background instanceof THREE.Color)) {
-      scene.background = new THREE.Color(bgHex);
-    } else {
-      scene.background.setHex(bgHex);
-    }
-
-    if (stageSettings.backdrop === 'grid' || stageSettings.backdrop === 'canvas') {
-      if (!scene.fog || !(scene.fog instanceof THREE.FogExp2)) {
-        scene.fog = new THREE.FogExp2(bgHex, 0.09);
-      } else {
-        scene.fog.color.setHex(bgHex);
-        scene.fog.density = 0.09;
-      }
-    } else {
+    if (stageSettings.backdrop === 'transparent') {
+      scene.background = null;
       scene.fog = null;
+      renderer.setClearColor(0x000000, 0);
+    } else {
+      let bgHex = 0x0a0a0a;
+      if (stageSettings.backdrop === 'chroma-green') bgHex = 0x00b140;
+      else if (stageSettings.backdrop === 'chroma-blue') bgHex = 0x0047bb;
+
+      renderer.setClearColor(bgHex, 1);
+      if (!(scene.background instanceof THREE.Color)) {
+        scene.background = new THREE.Color(bgHex);
+      } else {
+        scene.background.setHex(bgHex);
+      }
+
+      if (stageSettings.backdrop === 'grid' || stageSettings.backdrop === 'canvas') {
+        if (!scene.fog || !(scene.fog instanceof THREE.FogExp2)) {
+          scene.fog = new THREE.FogExp2(bgHex, 0.09);
+        } else {
+          scene.fog.color.setHex(bgHex);
+          scene.fog.density = 0.09;
+        }
+      } else {
+        scene.fog = null;
+      }
     }
 
     if (gridHelper) {
@@ -582,7 +600,9 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
 
   return (
     <div
-      className="relative w-full h-full overflow-hidden select-none"
+      className={`relative w-full h-full overflow-hidden select-none ${
+        !isObsOutput && stageSettings.backdrop === 'transparent' ? 'stage-transparent-checker' : ''
+      }`}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -603,7 +623,7 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
         </div>
       )}
 
-      {!rig && !isDragging && !contextLost && (
+      {!isObsOutput && !rig && !isDragging && !contextLost && (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
           <div className="pointer-events-auto w-full max-w-64 rounded-xl border border-line bg-surface-glass backdrop-blur-md p-5 flex flex-col items-center text-center gap-3">
             <div className="h-9 w-9 rounded-lg border border-line bg-subtle flex items-center justify-center text-ink-strong">

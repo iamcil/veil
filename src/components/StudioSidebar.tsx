@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import {
   Camera,
   CameraOff,
+  Cast,
   Check,
   Copy,
   FolderOpen,
@@ -107,6 +108,12 @@ interface StudioSidebarProps {
   onUploadPngSprite: (key: PngTuberSlotKey, file: File) => void;
   onImportPngFiles: (files: File[]) => void;
   onClearPngSprite: (key: PngTuberSlotKey) => void;
+  // OBS Studio Output
+  isTauri: boolean;
+  obsOutputOpen: boolean;
+  obsTransparent: boolean;
+  onToggleObsOutput: () => void;
+  onChangeObsTransparent: (transparent: boolean) => void;
 }
 
 const VTUBER_2D_LAYER_LABELS: Array<{ key: Vtuber2dLayerKey; label: string }> = [
@@ -194,6 +201,11 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
   onUploadPngSprite,
   onImportPngFiles,
   onClearPngSprite,
+  isTauri,
+  obsOutputOpen,
+  obsTransparent,
+  onToggleObsOutput,
+  onChangeObsTransparent,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const layer2dInputRef = useRef<HTMLInputElement | null>(null);
@@ -1083,6 +1095,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                     { id: 'canvas', label: 'Clean Canvas' },
                     { id: 'chroma-green', label: 'Chroma Green' },
                     { id: 'chroma-blue', label: 'Chroma Blue' },
+                    { id: 'transparent', label: 'Transparent' },
                   ] as Array<{ id: StageBackdrop; label: string }>
                 ).map((b) => (
                   <button
@@ -1092,6 +1105,8 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                       onChangeStageSettings({ ...stageSettings, backdrop: b.id })
                     }
                     className={`h-8 px-2.5 rounded-md border text-xs font-medium text-left transition-colors duration-150 cursor-pointer ${
+                      b.id === 'transparent' ? 'col-span-2' : ''
+                    } ${
                       stageSettings.backdrop === b.id
                         ? 'bg-accent text-accent-fg border-transparent'
                         : 'bg-surface text-ink-secondary border-line hover:bg-hover'
@@ -1195,6 +1210,40 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                   />
                 </div>
               )}
+            </section>
+
+            {/* OBS Studio Video Output */}
+            <section className="p-4 space-y-3">
+              <span className="block font-mono text-2xs uppercase tracking-wider text-ink-faint">
+                OBS Studio Output
+              </span>
+              <ToggleSwitch
+                label="Transparent Background"
+                checked={obsTransparent}
+                onChange={onChangeObsTransparent}
+              />
+              <Button
+                variant={obsOutputOpen ? 'outline' : 'primary'}
+                size="sm"
+                className="w-full"
+                onClick={onToggleObsOutput}
+              >
+                <Cast size={13} strokeWidth={1.75} />
+                <span>
+                  {isTauri
+                    ? obsOutputOpen
+                      ? 'Close OBS Output Window'
+                      : 'Open OBS Output Window'
+                    : obsOutputOpen
+                      ? 'Exit OBS Clean Stage'
+                      : 'Enter OBS Clean Stage'}
+                </span>
+              </Button>
+              <p className="text-2xs text-ink-subtle leading-relaxed">
+                {isTauri
+                  ? 'Capture "Veil — OBS Output" in OBS Window Capture with Allow Transparency enabled.'
+                  : 'Hides studio UI for clean window capture. Press Esc to exit.'}
+              </p>
             </section>
           </>
         )}

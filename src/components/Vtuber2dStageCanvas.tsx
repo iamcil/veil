@@ -25,6 +25,7 @@ interface Vtuber2dStageCanvasProps {
   onDropImageFiles: (files: File[]) => void;
   onImportClick?: () => void;
   externalDraggingFile?: boolean;
+  isObsOutput?: boolean;
 }
 
 const IMAGE_EXT_RE = /\.(png|webp|gif|svg|jpe?g)$/i;
@@ -35,6 +36,11 @@ function drawStageBackdrop(
   h: number,
   stage: StageSettings,
 ) {
+  if (stage.backdrop === 'transparent') {
+    ctx.clearRect(0, 0, w, h);
+    return;
+  }
+
   let bg = '#0a0a0a';
   if (stage.backdrop === 'chroma-green') bg = '#00b140';
   else if (stage.backdrop === 'chroma-blue') bg = '#0047bb';
@@ -153,6 +159,7 @@ export const Vtuber2dStageCanvas: React.FC<Vtuber2dStageCanvasProps> = ({
   onDropImageFiles,
   onImportClick,
   externalDraggingFile = false,
+  isObsOutput = false,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -565,7 +572,9 @@ export const Vtuber2dStageCanvas: React.FC<Vtuber2dStageCanvasProps> = ({
   return (
     <div
       ref={containerRef}
-      className="relative w-full h-full overflow-hidden select-none cursor-grab active:cursor-grabbing"
+      className={`relative w-full h-full overflow-hidden select-none cursor-grab active:cursor-grabbing ${
+        !isObsOutput && stageSettings.backdrop === 'transparent' ? 'stage-transparent-checker' : ''
+      }`}
       onWheel={handleWheel}
       onMouseDown={handleMouseDown}
       onMouseMove={handleMouseMove}
@@ -592,7 +601,7 @@ export const Vtuber2dStageCanvas: React.FC<Vtuber2dStageCanvasProps> = ({
     >
       <canvas ref={canvasRef} className="block w-full h-full" />
 
-      {!Object.values(vtuber2dLayers).some(Boolean) && !isDragging && (
+      {!isObsOutput && !Object.values(vtuber2dLayers).some(Boolean) && !isDragging && (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
           <div
             onMouseDown={(e) => e.stopPropagation()}
