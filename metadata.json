@@ -1,0 +1,7 @@
+{
+  "name": "Veil",
+  "description": "Monochrome VRM VTuber studio with live webcam face and hand tracking, expression controls, and external tracking bridge.",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}

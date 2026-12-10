@@ -1,0 +1,1016 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Camera,
+  CameraOff,
+  Eye,
+  EyeOff,
+  Keyboard,
+  Maximize2,
+  Minimize2,
+  PanelRightClose,
+  PanelRightOpen,
+  ShieldOff,
+} from 'lucide-react';
+import { Button, IconButton } from './components/ui/Primitives';
+import { VrmStageCanvas } from './components/VrmStageCanvas';
+import { Vtuber2dStageCanvas } from './components/Vtuber2dStageCanvas';
+import { PngTuberStageCanvas } from './components/PngTuberStageCanvas';
+import { StudioSidebar } from './components/StudioSidebar';
+import { ModeSelector } from './components/ModeSelector';
+import { KeybindsModal } from './components/KeybindsModal';
+import {
+  AdvancedSection,
+  BridgeState,
+  CameraPreset,
+  createEmptyTrackingFrame,
+  DEFAULT_PNGTUBER_SETTINGS,
+  DEFAULT_PNGTUBER_SPRITES,
+  DEFAULT_STAGE_SETTINGS,
+  DEFAULT_TRACKING_SETTINGS,
+  DEFAULT_VTUBER_2D_LAYERS,
+  DEFAULT_VTUBER_2D_SETTINGS,
+  DockTab,
+  LoadedAvatarEntry,
+  PngTuberSettings,
+  PngTuberSlotKey,
+  PngTuberSprites,
+  StageSettings,
+  StudioMode,
+  TrackingFrame,
+  TrackingSettings,
+  TrackingSourceMode,
+  Vtuber2dLayerKey,
+  Vtuber2dLayers,
+  Vtuber2dSettings,
+} from './types/vtuber';
+import { VrmRigAdapter } from './vrm/VrmRigAdapter';
+import { loadVrmFromFile } from './vrm/loadVrmModel';
+import { WebcamTracker } from './tracking/webcamTracker';
+import { MicLipSyncTracker } from './tracking/micLipSync';
+import { sampleDemoTrackingFrame } from './tracking/demoTracker';
+import { applyBridgePacket, BridgePacket } from './tracking/wsBridgeClient';
+import { addLog } from './lib/logger';
+
+function readInitialZoom(): number {
+  try {
+    const raw = localStorage.getItem('veil_app_zoom');
+    const parsed = raw ? parseFloat(raw) : 1;
+    if (!Number.isNaN(parsed) && parsed >= 0.7 && parsed <= 1.8) return parsed;
+  } catch {
+    // Ignore storage errors
+  }
+  return 1;
+}
+
+export function App() {
+  const [studioMode, setStudioMode] = useState<StudioMode>('3d');
+  const [uiZoom, setUiZoom] = useState<number>(readInitialZoom);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [activeTab, setActiveTab] = useState<DockTab>('studio');
+  const [advancedSection, setAdvancedSection] = useState<AdvancedSection>('tuning');
+  const [keybindsOpen, setKeybindsOpen] = useState(false);
+
+  // Avatars registry (starts empty — user imports .vrm file)
+  const rigsMapRef = useRef<Map<string, VrmRigAdapter>>(new Map());
+  const [avatars, setAvatars] = useState<LoadedAvatarEntry[]>([]);
+  const [activeAvatarId, setActiveAvatarId] = useState<string | null>(null);
+  const [activeRig, setActiveRig] = useState<VrmRigAdapter | null>(null);
+  const [vrmLoading, setVrmLoading] = useState(false);
+  const [vrmError, setVrmError] = useState<string | null>(null);
+
+  // 2D VTuber & PNGTuber state
+  const objectUrlsRef = useRef<Set<string>>(new Set());
+  const [vtuber2dLayers, setVtuber2dLayers] = useState<Vtuber2dLayers>(
+    DEFAULT_VTUBER_2D_LAYERS,
+  );
+  const [vtuber2dSettings, setVtuber2dSettings] = useState<Vtuber2dSettings>(
+    DEFAULT_VTUBER_2D_SETTINGS,
+  );
+  const [pngSprites, setPngSprites] = useState<PngTuberSprites>(DEFAULT_PNGTUBER_SPRITES);
+  const [pngSettings, setPngSettings] = useState<PngTuberSettings>(DEFAULT_PNGTUBER_SETTINGS);
+
+  // Tracking & Mic Lip-Sync state
+  const trackingFrameRef = useRef<TrackingFrame>(createEmptyTrackingFrame());
+  const [trackingMode, setTrackingMode] = useState<TrackingSourceMode>('idle');
+  const [trackingSettings, setTrackingSettings] = useState<TrackingSettings>(
+    DEFAULT_TRACKING_SETTINGS,
+  );
+  const trackingSettingsRef = useRef<TrackingSettings>(trackingSettings);
+  useEffect(() => {
+    trackingSettingsRef.current = trackingSettings;
+  }, [trackingSettings]);
+
+  const [stageSettings, setStageSettings] = useState<StageSettings>(DEFAULT_STAGE_SETTINGS);
+  const [manualExpressions, setManualExpressions] = useState<Record<string, number>>({});
+  const [cameraPresetRequest, setCameraPresetRequest] = useState<{
+    preset: CameraPreset;
+    nonce: number;
+  } | null>(null);
+
+  // Webcam & MediaPipe refs
+  const webcamTrackerRef = useRef<WebcamTracker | null>(null);
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [webcamStatus, setWebcamStatus] = useState<string | null>(null);
+  const [webcamError, setWebcamError] = useState<string | null>(null);
+  const [cameras, setCameras] = useState<MediaDeviceInfo[]>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState<string>('');
+  const [cameraSwitchNonce, setCameraSwitchNonce] = useState(0);
+  const [cameraFullscreen, setCameraFullscreen] = useState(false);
+  const selectedCameraIdRef = useRef<string>('');
+
+  // Microphone Lip-Sync refs
+  const micTrackerRef = useRef<MicLipSyncTracker | null>(null);
+  const micLevelRef = useRef<number>(0);
+  const [micLevel, setMicLevel] = useState(0);
+  const [micError, setMicError] = useState<string | null>(null);
+
+  // External WebSocket bridge
+  const wsRef = useRef<WebSocket | null>(null);
+  const [bridgeState, setBridgeState] = useState<BridgeState>({
+    url: 'ws://localhost:8765',
+    status: 'disconnected',
+    lastError: null,
+    packetsReceived: 0,
+    lastPacketAt: null,
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.add('dark');
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('veil_app_zoom', String(uiZoom));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [uiZoom]);
+
+  useEffect(() => {
+    const rigsMap = rigsMapRef.current;
+    const objectUrls = objectUrlsRef.current;
+    return () => {
+      webcamTrackerRef.current?.dispose();
+      micTrackerRef.current?.dispose();
+      wsRef.current?.close();
+      for (const r of rigsMap.values()) {
+        r.dispose();
+      }
+      rigsMap.clear();
+      for (const url of objectUrls) {
+        URL.revokeObjectURL(url);
+      }
+      objectUrls.clear();
+    };
+  }, []);
+
+  // Microphone Lip-Sync Loop (works independently of camera)
+  useEffect(() => {
+    if (!trackingSettings.micLipSyncEnabled) {
+      micTrackerRef.current?.stop();
+      trackingFrameRef.current.micActive = false;
+      trackingFrameRef.current.micMouth = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+      micLevelRef.current = 0;
+      return;
+    }
+
+    let cancelled = false;
+    let raf = 0;
+
+    const startMic = async () => {
+      setMicError(null);
+      try {
+        if (!micTrackerRef.current) {
+          micTrackerRef.current = new MicLipSyncTracker();
+        }
+        const mic = micTrackerRef.current;
+        await mic.start();
+        if (cancelled) {
+          mic.stop();
+          return;
+        }
+
+        const loop = () => {
+          if (cancelled) return;
+          const sample = mic.sample(trackingSettingsRef.current.micGain);
+          trackingFrameRef.current.micActive = sample.active;
+          trackingFrameRef.current.micMouth.aa = sample.aa;
+          trackingFrameRef.current.micMouth.ih = sample.ih;
+          trackingFrameRef.current.micMouth.ou = sample.ou;
+          trackingFrameRef.current.micMouth.ee = sample.ee;
+          trackingFrameRef.current.micMouth.oh = sample.oh;
+          micLevelRef.current = sample.level;
+          raf = requestAnimationFrame(loop);
+        };
+        raf = requestAnimationFrame(loop);
+      } catch (err) {
+        if (!cancelled) {
+          const message =
+            err instanceof Error ? err.message : 'Unable to access microphone.';
+          addLog('error', 'Tracker', 'Microphone lip-sync failed', message);
+          setMicError(message);
+          setTrackingSettings((prev) => ({ ...prev, micLipSyncEnabled: false }));
+        }
+      }
+    };
+
+    startMic();
+
+    const meterTimer = window.setInterval(() => {
+      setMicLevel(micLevelRef.current);
+    }, 85);
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      window.clearInterval(meterTimer);
+      micTrackerRef.current?.stop();
+      trackingFrameRef.current.micActive = false;
+      trackingFrameRef.current.micMouth = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+      micLevelRef.current = 0;
+      setMicLevel(0);
+    };
+  }, [trackingSettings.micLipSyncEnabled]);
+
+  // Camera / Demo / Bridge driver loop
+  useEffect(() => {
+    if (trackingMode === 'idle') {
+      webcamTrackerRef.current?.stopCamera();
+      const prevMicActive = trackingFrameRef.current.micActive;
+      const prevMicMouth = { ...trackingFrameRef.current.micMouth };
+      const fresh = createEmptyTrackingFrame();
+      fresh.micActive = prevMicActive;
+      fresh.micMouth = prevMicMouth;
+      trackingFrameRef.current = fresh;
+      return;
+    }
+
+    if (trackingMode === 'demo') {
+      webcamTrackerRef.current?.stopCamera();
+      addLog('info', 'Tracker', 'Started Demo Motion playback.');
+      let raf = 0;
+      const start = performance.now();
+      const loop = () => {
+        const t = (performance.now() - start) / 1000;
+        sampleDemoTrackingFrame(t, trackingFrameRef.current);
+        raf = requestAnimationFrame(loop);
+      };
+      raf = requestAnimationFrame(loop);
+      return () => cancelAnimationFrame(raf);
+    }
+
+    if (trackingMode === 'bridge') {
+      webcamTrackerRef.current?.stopCamera();
+      return;
+    }
+
+    // Refuse camera startup if cameraHardBlocked is enabled
+    if (trackingSettingsRef.current.cameraHardBlocked) {
+      webcamTrackerRef.current?.stopCamera();
+      return;
+    }
+
+    let cancelled = false;
+    let raf = 0;
+
+    const startWebcam = async () => {
+      setWebcamError(null);
+      try {
+        if (trackingSettingsRef.current.cameraHardBlocked) {
+          throw new Error('Camera usage is currently blocked.');
+        }
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error('Camera capture is unavailable in this browser context.');
+        }
+
+        const videoEl = videoElRef.current;
+        if (!videoEl) throw new Error('Video element is not mounted.');
+
+        if (!webcamTrackerRef.current) {
+          webcamTrackerRef.current = new WebcamTracker();
+        }
+        const tracker = webcamTrackerRef.current;
+
+        setWebcamStatus('Requesting camera...');
+        await tracker.startCamera(videoEl, selectedCameraIdRef.current || undefined);
+        if (cancelled || trackingSettingsRef.current.cameraHardBlocked) {
+          tracker.stopCamera();
+          return;
+        }
+
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+          setCameras(videoInputs);
+          if (!selectedCameraIdRef.current && videoInputs[0]?.deviceId) {
+            selectedCameraIdRef.current = videoInputs[0].deviceId;
+            setSelectedCameraId(videoInputs[0].deviceId);
+          }
+        } catch {
+          // Device enumeration optional
+        }
+
+        await tracker.init((msg) => {
+          if (!cancelled) setWebcamStatus(msg);
+        });
+        if (cancelled || trackingSettingsRef.current.cameraHardBlocked) {
+          tracker.stopCamera();
+          return;
+        }
+
+        setWebcamStatus('Live');
+
+        const loop = () => {
+          if (cancelled || trackingSettingsRef.current.cameraHardBlocked) return;
+          const ts = trackingSettingsRef.current;
+          tracker.processFrame(
+            trackingFrameRef.current,
+            {
+              faceEnabled: ts.faceEnabled,
+              handsEnabled: ts.handsEnabled,
+              bodyEnabled: ts.bodyEnabled,
+              legsEnabled: ts.legsEnabled,
+              mirror: ts.mirror,
+              cameraDisplayBlocked: ts.cameraDisplayBlocked,
+              smoothing: ts.smoothing,
+            },
+            ts.cameraDisplayBlocked ? null : previewCanvasRef.current,
+          );
+          raf = requestAnimationFrame(loop);
+        };
+        raf = requestAnimationFrame(loop);
+      } catch (err) {
+        if (!cancelled) {
+          const message =
+            err instanceof Error ? err.message : 'Unable to start webcam tracking.';
+          addLog('error', 'Camera', 'Webcam tracking failed to start', message);
+          setWebcamError(message);
+          setWebcamStatus(null);
+          setTrackingMode('idle');
+        }
+      }
+    };
+
+    startWebcam();
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      webcamTrackerRef.current?.stopCamera();
+    };
+  }, [trackingMode, cameraSwitchNonce]);
+
+  const handleToggleCameraDisplayBlocked = useCallback(() => {
+    setTrackingSettings((prev) => {
+      const nextBlocked = !prev.cameraDisplayBlocked;
+      if (nextBlocked) {
+        setCameraFullscreen(false);
+      }
+      addLog(
+        'info',
+        'Camera',
+        nextBlocked ? 'Camera display blocked.' : 'Camera display unblocked.',
+      );
+      return { ...prev, cameraDisplayBlocked: nextBlocked };
+    });
+  }, []);
+
+  const handleToggleCameraHardBlocked = useCallback(() => {
+    setTrackingSettings((prev) => {
+      const nextHardBlocked = !prev.cameraHardBlocked;
+      if (nextHardBlocked) {
+        webcamTrackerRef.current?.stopCamera();
+        setCameraFullscreen(false);
+        setWebcamStatus(null);
+        setWebcamError(null);
+        setTrackingMode((m) => (m === 'webcam' ? 'idle' : m));
+        addLog('info', 'Camera', 'Camera completely blocked from being used.');
+      } else {
+        addLog('info', 'Camera', 'Camera usage unblocked.');
+      }
+      return { ...prev, cameraHardBlocked: nextHardBlocked };
+    });
+  }, []);
+
+  const handleSelectCameraId = useCallback(
+    (id: string) => {
+      selectedCameraIdRef.current = id;
+      setSelectedCameraId(id);
+      if (trackingMode === 'webcam' && !trackingSettingsRef.current.cameraHardBlocked) {
+        setCameraSwitchNonce((n) => n + 1);
+      }
+    },
+    [trackingMode],
+  );
+
+  const handleImportVrmFile = useCallback(async (file: File) => {
+    if (!file.name.toLowerCase().endsWith('.vrm')) {
+      const msg = `"${file.name}" is not a .vrm file.`;
+      setVrmError(msg);
+      addLog('warn', 'VRM', 'Rejected non-VRM file drop', msg);
+      setActiveTab('studio');
+      setSidebarOpen(true);
+      return;
+    }
+
+    setVrmError(null);
+    setVrmLoading(true);
+    try {
+      const rig = await loadVrmFromFile(file);
+      rigsMapRef.current.set(rig.id, rig);
+      setAvatars((prev) => [...prev, rig.meta]);
+      setActiveAvatarId(rig.id);
+      setActiveRig(rig);
+      setManualExpressions({});
+      setActiveTab('studio');
+      setSidebarOpen(true);
+    } catch (err) {
+      setVrmError(err instanceof Error ? err.message : 'Failed to import VRM file.');
+      setActiveTab('studio');
+      setSidebarOpen(true);
+    } finally {
+      setVrmLoading(false);
+    }
+  }, []);
+
+  const handleRemoveAvatar = useCallback(
+    (id: string) => {
+      const rig = rigsMapRef.current.get(id);
+      if (rig) {
+        rig.dispose();
+        rigsMapRef.current.delete(id);
+        addLog('info', 'VRM', `Removed "${rig.meta.name}" from stage.`);
+      }
+      setAvatars((prev) => {
+        const next = prev.filter((a) => a.id !== id);
+        if (activeAvatarId === id) {
+          const nextId = next[0]?.id ?? null;
+          setActiveAvatarId(nextId);
+          setActiveRig(nextId ? rigsMapRef.current.get(nextId) ?? null : null);
+          setManualExpressions({});
+        }
+        return next;
+      });
+    },
+    [activeAvatarId],
+  );
+
+  const handleUpload2dLayer = useCallback((key: Vtuber2dLayerKey, file: File) => {
+    const url = URL.createObjectURL(file);
+    objectUrlsRef.current.add(url);
+    setVtuber2dLayers((prev) => {
+      const old = prev[key];
+      if (old?.url && objectUrlsRef.current.has(old.url)) {
+        URL.revokeObjectURL(old.url);
+        objectUrlsRef.current.delete(old.url);
+      }
+      return { ...prev, [key]: { name: file.name, url } };
+    });
+  }, []);
+
+  const handleClear2dLayer = useCallback((key: Vtuber2dLayerKey) => {
+    setVtuber2dLayers((prev) => {
+      const old = prev[key];
+      if (old?.url && objectUrlsRef.current.has(old.url)) {
+        URL.revokeObjectURL(old.url);
+        objectUrlsRef.current.delete(old.url);
+      }
+      return { ...prev, [key]: null };
+    });
+  }, []);
+
+  const handleUploadPngSprite = useCallback((key: PngTuberSlotKey, file: File) => {
+    const url = URL.createObjectURL(file);
+    objectUrlsRef.current.add(url);
+    setPngSprites((prev) => {
+      const old = prev[key];
+      if (old?.url && objectUrlsRef.current.has(old.url)) {
+        URL.revokeObjectURL(old.url);
+        objectUrlsRef.current.delete(old.url);
+      }
+      return { ...prev, [key]: { name: file.name, url } };
+    });
+  }, []);
+
+  const handleClearPngSprite = useCallback((key: PngTuberSlotKey) => {
+    setPngSprites((prev) => {
+      const old = prev[key];
+      if (old?.url && objectUrlsRef.current.has(old.url)) {
+        URL.revokeObjectURL(old.url);
+        objectUrlsRef.current.delete(old.url);
+      }
+      return { ...prev, [key]: null };
+    });
+  }, []);
+
+  const handleResetPose = useCallback(() => {
+    if (studioMode === '3d') {
+      activeRig?.resetPose();
+    } else if (studioMode === '2d') {
+      setVtuber2dSettings((prev) => ({ ...prev, zoom: 1, offsetX: 0, offsetY: 0 }));
+    } else {
+      setPngSettings((prev) => ({ ...prev, zoom: 1, offsetX: 0, offsetY: 0 }));
+    }
+    setManualExpressions({});
+    if (trackingMode === 'idle') {
+      const prevMicActive = trackingFrameRef.current.micActive;
+      const prevMicMouth = { ...trackingFrameRef.current.micMouth };
+      const fresh = createEmptyTrackingFrame();
+      fresh.micActive = prevMicActive;
+      fresh.micMouth = prevMicMouth;
+      trackingFrameRef.current = fresh;
+    }
+    addLog('info', 'VRM', 'Reset avatar pose and expressions.');
+  }, [activeRig, studioMode, trackingMode]);
+
+  const handleConnectBridge = useCallback((url: string) => {
+    wsRef.current?.close();
+    addLog('info', 'Bridge', `Connecting to external tracking bridge at ${url}...`);
+    setBridgeState({
+      url,
+      status: 'connecting',
+      lastError: null,
+      packetsReceived: 0,
+      lastPacketAt: null,
+    });
+
+    try {
+      const ws = new WebSocket(url);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        addLog('success', 'Bridge', `Connected to ${url}`);
+        setTrackingMode('bridge');
+        setBridgeState((prev) => ({
+          ...prev,
+          status: 'connected',
+          lastError: null,
+        }));
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const pkt = JSON.parse(String(event.data)) as BridgePacket;
+          applyBridgePacket(pkt, trackingFrameRef.current);
+          setBridgeState((prev) => ({
+            ...prev,
+            packetsReceived: prev.packetsReceived + 1,
+            lastPacketAt: Date.now(),
+          }));
+        } catch {
+          // Ignore malformed JSON packet
+        }
+      };
+
+      ws.onerror = () => {
+        addLog('error', 'Bridge', `WebSocket connection failed (${url}).`);
+        setBridgeState((prev) => ({
+          ...prev,
+          status: 'error',
+          lastError: 'WebSocket connection failed. Verify external bridge is running.',
+        }));
+      };
+
+      ws.onclose = () => {
+        addLog('info', 'Bridge', 'WebSocket bridge disconnected.');
+        setBridgeState((prev) =>
+          prev.status === 'error' ? prev : { ...prev, status: 'disconnected' },
+        );
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Invalid WebSocket URL.';
+      addLog('error', 'Bridge', 'Invalid WebSocket URL', msg);
+      setBridgeState((prev) => ({
+        ...prev,
+        status: 'error',
+        lastError: msg,
+      }));
+    }
+  }, []);
+
+  const handleDisconnectBridge = useCallback(() => {
+    wsRef.current?.close();
+    wsRef.current = null;
+    setBridgeState((prev) => ({ ...prev, status: 'disconnected', lastError: null }));
+    if (trackingMode === 'bridge') {
+      setTrackingMode('idle');
+    }
+  }, [trackingMode]);
+
+  const handleSendTestBridgePacket = useCallback(() => {
+    setTrackingMode('bridge');
+    const pkt: BridgePacket = {
+      head: { pitch: -0.08, yaw: 0.24, roll: -0.1 },
+      mouth: { aa: 0.55 },
+      expressions: { happy: 0.7 },
+      rightHand: {
+        detected: true,
+        wristPosition: { x: -0.45, y: 0.45, z: 0.15 },
+        wristRotation: { x: 0.1, y: 0.15, z: 0.25 },
+        curls: { thumb: 0.1, index: 0.05, middle: 0.05, ring: 0.9, little: 0.92 },
+      },
+    };
+    applyBridgePacket(pkt, trackingFrameRef.current);
+    addLog('info', 'Bridge', 'Injected test tracking packet.');
+    setBridgeState((prev) => ({
+      ...prev,
+      packetsReceived: prev.packetsReceived + 1,
+      lastPacketAt: Date.now(),
+    }));
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT';
+
+      if ((e.metaKey || e.ctrlKey) && (e.key === '=' || e.key === '+')) {
+        e.preventDefault();
+        setUiZoom((z) => Math.min(1.8, +(z + 0.1).toFixed(1)));
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === '-') {
+        e.preventDefault();
+        setUiZoom((z) => Math.max(0.7, +(z - 0.1).toFixed(1)));
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === '0') {
+        e.preventDefault();
+        setUiZoom(1);
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        setCameraFullscreen(false);
+        return;
+      }
+
+      if (inInput) return;
+
+      if (e.key === 'r' || e.key === 'R') {
+        setCameraPresetRequest({ preset: 'bust', nonce: Date.now() });
+      } else if (e.key === '?') {
+        setKeybindsOpen((v) => !v);
+      } else if (e.key === '0') {
+        setManualExpressions({});
+      } else if (['1', '2', '3', '4', '5'].includes(e.key)) {
+        const map: Record<string, string> = {
+          '1': 'happy',
+          '2': 'angry',
+          '3': 'sad',
+          '4': 'surprised',
+          '5': 'relaxed',
+        };
+        const chosen = map[e.key];
+        setManualExpressions((prev) => {
+          const nextActive = (prev[chosen] ?? 0) < 0.5;
+          return nextActive ? { [chosen]: 1 } : {};
+        });
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  return (
+    <div
+      className="h-screen w-screen overflow-hidden flex flex-col bg-canvas"
+      style={uiZoom !== 1 ? { zoom: uiZoom } : undefined}
+    >
+      {/* Keep video element actively decoded offscreen when camera is permitted */}
+      <video
+        ref={videoElRef}
+        playsInline
+        muted
+        className="pointer-events-none fixed -left-[9999px] top-0 w-16 h-12 opacity-0"
+      />
+
+      {/* Top Bar with Always-Visible Privacy & Mic Toggles */}
+      <header className="h-12 px-4 sm:px-5 bg-sidebar border-b border-line flex items-center justify-between gap-3 shrink-0 select-none">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="font-display text-base font-bold tracking-tight text-ink-strong whitespace-nowrap">
+            Veil
+          </span>
+          <ModeSelector mode={studioMode} onChangeMode={setStudioMode} />
+          {studioMode === '3d' && activeRig && (
+            <>
+              <span className="hidden sm:inline text-ink-dim" aria-hidden="true">
+                /
+              </span>
+              <span className="hidden sm:inline font-mono text-xs text-ink-subtle truncate">
+                {activeRig.meta.name}
+              </span>
+            </>
+          )}
+        </div>
+
+        {/* Always-visible icon-only privacy toggles + shortcuts + full sidebar toggle */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <IconButton
+            label={
+              trackingSettings.cameraDisplayBlocked
+                ? 'Camera display blocked (click to show)'
+                : 'Block camera display'
+            }
+            variant={trackingSettings.cameraDisplayBlocked ? 'solid' : 'outline'}
+            size="md"
+            onClick={handleToggleCameraDisplayBlocked}
+          >
+            {trackingSettings.cameraDisplayBlocked ? (
+              <EyeOff size={14} strokeWidth={1.75} />
+            ) : (
+              <Eye size={14} strokeWidth={1.75} />
+            )}
+          </IconButton>
+
+          <IconButton
+            label={
+              trackingSettings.cameraHardBlocked
+                ? 'Camera blocked (click to allow)'
+                : 'Block camera completely'
+            }
+            variant={trackingSettings.cameraHardBlocked ? 'danger' : 'outline'}
+            size="md"
+            onClick={handleToggleCameraHardBlocked}
+          >
+            {trackingSettings.cameraHardBlocked ? (
+              <CameraOff size={14} strokeWidth={1.75} />
+            ) : (
+              <Camera size={14} strokeWidth={1.75} />
+            )}
+          </IconButton>
+
+          <div className="w-px h-5 bg-line mx-0.5" />
+
+          <IconButton
+            label="Keyboard shortcuts"
+            variant="outline"
+            size="md"
+            onClick={() => setKeybindsOpen(true)}
+          >
+            <Keyboard size={14} strokeWidth={1.75} />
+          </IconButton>
+
+          <IconButton
+            label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+            variant="outline"
+            size="md"
+            onClick={() => setSidebarOpen((v) => !v)}
+          >
+            {sidebarOpen ? (
+              <PanelRightClose size={14} strokeWidth={1.75} />
+            ) : (
+              <PanelRightOpen size={14} strokeWidth={1.75} />
+            )}
+          </IconButton>
+        </div>
+      </header>
+
+      {/* Workspace Row: 3D Stage + Collapsible Right Sidebar */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        <main className="relative flex-1 min-w-0 h-full overflow-hidden bg-canvas">
+          {studioMode === '3d' && (
+            <VrmStageCanvas
+              rig={activeRig}
+              trackingFrameRef={trackingFrameRef}
+              trackingSettings={trackingSettings}
+              stageSettings={stageSettings}
+              manualExpressions={manualExpressions}
+              cameraPresetRequest={cameraPresetRequest}
+              onDropVrmFile={handleImportVrmFile}
+            />
+          )}
+
+          {studioMode === '2d' && (
+            <Vtuber2dStageCanvas
+              trackingFrameRef={trackingFrameRef}
+              trackingSettings={trackingSettings}
+              trackingMode={trackingMode}
+              stageSettings={stageSettings}
+              manualExpressions={manualExpressions}
+              vtuber2dLayers={vtuber2dLayers}
+              vtuber2dSettings={vtuber2dSettings}
+              onChangeVtuber2dSettings={setVtuber2dSettings}
+              cameraPresetRequest={cameraPresetRequest}
+              onDropImageFile={(file) => handleUpload2dLayer('head', file)}
+            />
+          )}
+
+          {studioMode === 'png' && (
+            <PngTuberStageCanvas
+              trackingFrameRef={trackingFrameRef}
+              trackingSettings={trackingSettings}
+              trackingMode={trackingMode}
+              micLevelRef={micLevelRef}
+              stageSettings={stageSettings}
+              manualExpressions={manualExpressions}
+              pngSprites={pngSprites}
+              pngSettings={pngSettings}
+              onChangePngSettings={setPngSettings}
+              cameraPresetRequest={cameraPresetRequest}
+              onDropSpriteFile={(file) => handleUploadPngSprite('idle', file)}
+            />
+          )}
+
+          {/* Minimal Framing Shortcuts when avatar/rig/sprite is on stage */}
+          {((studioMode === '3d' && activeRig) ||
+            (studioMode === '2d' && Object.values(vtuber2dLayers).some(Boolean)) ||
+            (studioMode === 'png' && Object.values(pngSprites).some(Boolean))) && (
+            <div className="pointer-events-auto absolute top-4 left-4 z-10 inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-line bg-surface">
+              {(['face', 'bust', 'full'] as CameraPreset[]).map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() =>
+                    setCameraPresetRequest({ preset, nonce: Date.now() })
+                  }
+                  className="px-2 py-0.5 rounded-sm font-mono text-2xs uppercase text-ink-muted hover:bg-hover hover:text-ink-strong transition-colors cursor-pointer"
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Webcam PiP Monitor: ONLY rendered when display is explicitly unblocked AND camera allowed */}
+          {trackingMode === 'webcam' &&
+            !trackingSettings.cameraHardBlocked &&
+            !trackingSettings.cameraDisplayBlocked &&
+            !cameraFullscreen && (
+              <div className="absolute top-4 right-4 z-10 w-52 rounded-lg border border-line bg-surface overflow-hidden">
+                <div className="px-2.5 py-1.5 border-b border-line bg-sidebar flex items-center justify-between gap-2">
+                  <span className="font-mono text-2xs text-ink-subtle truncate">
+                    Camera Feed
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <IconButton
+                      label="Block camera display"
+                      variant="ghost"
+                      size="xs"
+                      onClick={handleToggleCameraDisplayBlocked}
+                    >
+                      <ShieldOff size={12} strokeWidth={1.75} />
+                    </IconButton>
+                    <IconButton
+                      label="Fullscreen camera feed"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setCameraFullscreen(true)}
+                    >
+                      <Maximize2 size={12} strokeWidth={1.75} />
+                    </IconButton>
+                  </div>
+                </div>
+                <canvas
+                  ref={previewCanvasRef}
+                  width={320}
+                  height={240}
+                  className="w-full h-auto block bg-subtle"
+                />
+              </div>
+            )}
+
+          {/* Fullscreen Camera Feed Overlay */}
+          {trackingMode === 'webcam' &&
+            !trackingSettings.cameraHardBlocked &&
+            !trackingSettings.cameraDisplayBlocked &&
+            cameraFullscreen && (
+              <div className="fixed inset-0 z-40 bg-canvas flex flex-col">
+                <div className="h-12 px-4 sm:px-6 bg-sidebar border-b border-line flex items-center justify-between gap-4 shrink-0">
+                  <span className="font-display text-sm font-semibold text-ink-strong">
+                    Camera Tracking View
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => webcamTrackerRef.current?.calibrateNeutralHead()}
+                    >
+                      <span>Center Head</span>
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={handleToggleCameraDisplayBlocked}
+                    >
+                      <ShieldOff size={13} strokeWidth={1.75} />
+                      <span>Block Display</span>
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => setCameraFullscreen(false)}
+                    >
+                      <Minimize2 size={13} strokeWidth={1.75} />
+                      <span>Exit Fullscreen</span>
+                    </Button>
+                  </div>
+                </div>
+                <div className="flex-1 min-h-0 flex items-center justify-center p-4 sm:p-6 bg-canvas">
+                  <canvas
+                    ref={previewCanvasRef}
+                    width={960}
+                    height={720}
+                    className="max-w-full max-h-full rounded-xl border border-line bg-subtle object-contain"
+                  />
+                </div>
+              </div>
+            )}
+        </main>
+
+        <StudioSidebar
+          open={sidebarOpen}
+          studioMode={studioMode}
+          activeTab={activeTab}
+          onChangeTab={setActiveTab}
+          advancedSection={advancedSection}
+          onChangeAdvancedSection={setAdvancedSection}
+          avatars={avatars}
+          activeAvatarId={activeAvatarId}
+          onSelectAvatar={(id) => {
+            setActiveAvatarId(id);
+            setActiveRig(rigsMapRef.current.get(id) ?? null);
+            setManualExpressions({});
+          }}
+          onRemoveAvatar={handleRemoveAvatar}
+          onImportVrmFile={handleImportVrmFile}
+          vrmLoading={vrmLoading}
+          vrmError={vrmError}
+          onClearVrmError={() => setVrmError(null)}
+          onResetPose={handleResetPose}
+          trackingMode={trackingMode}
+          onSetTrackingMode={(nextMode) => {
+            if (nextMode === 'webcam' && trackingSettingsRef.current.cameraHardBlocked) {
+              addLog('warn', 'Camera', 'Blocked attempt to start camera while Camera Block is ON.');
+              return;
+            }
+            if (nextMode !== 'webcam') setWebcamStatus(null);
+            setTrackingMode(nextMode);
+          }}
+          trackingSettings={trackingSettings}
+          onChangeTrackingSettings={setTrackingSettings}
+          webcamStatus={webcamStatus}
+          webcamError={webcamError}
+          onClearWebcamError={() => setWebcamError(null)}
+          micError={micError}
+          onClearMicError={() => setMicError(null)}
+          micLevel={micLevel}
+          cameras={cameras}
+          selectedCameraId={selectedCameraId}
+          onSelectCameraId={handleSelectCameraId}
+          onCalibrateHead={() => webcamTrackerRef.current?.calibrateNeutralHead()}
+          onOpenCameraFullscreen={() => {
+            if (!trackingSettings.cameraDisplayBlocked && !trackingSettings.cameraHardBlocked) {
+              setCameraFullscreen(true);
+            }
+          }}
+          expressionNames={
+            studioMode === '3d'
+              ? activeRig
+                ? activeRig.getExpressionNames()
+                : []
+              : ['happy', 'angry', 'sad', 'surprised', 'relaxed']
+          }
+          manualExpressions={manualExpressions}
+          onChangeExpression={(name, val) =>
+            setManualExpressions((prev) => ({ ...prev, [name]: val }))
+          }
+          onClearExpressions={() => setManualExpressions({})}
+          stageSettings={stageSettings}
+          onChangeStageSettings={setStageSettings}
+          onSelectCameraPreset={(preset) =>
+            setCameraPresetRequest({ preset, nonce: Date.now() })
+          }
+          bridgeState={bridgeState}
+          onConnectBridge={handleConnectBridge}
+          onDisconnectBridge={handleDisconnectBridge}
+          onSendTestBridgePacket={handleSendTestBridgePacket}
+          vtuber2dLayers={vtuber2dLayers}
+          vtuber2dSettings={vtuber2dSettings}
+          onChangeVtuber2dSettings={setVtuber2dSettings}
+          onUpload2dLayer={handleUpload2dLayer}
+          onClear2dLayer={handleClear2dLayer}
+          pngSprites={pngSprites}
+          pngSettings={pngSettings}
+          onChangePngSettings={setPngSettings}
+          onUploadPngSprite={handleUploadPngSprite}
+          onClearPngSprite={handleClearPngSprite}
+        />
+      </div>
+
+      <KeybindsModal
+        open={keybindsOpen}
+        onClose={() => setKeybindsOpen(false)}
+        zoom={uiZoom}
+        onZoomChange={setUiZoom}
+      />
+    </div>
+  );
+}
+
+export default App;
