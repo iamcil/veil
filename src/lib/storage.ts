@@ -128,6 +128,41 @@ export interface StoredPngSpriteRecord {
   blob: Blob;
 }
 
+interface RawStoredVrmRecord {
+  id: string;
+  fileName: string;
+  data?: ArrayBuffer;
+  mimeType?: string;
+  blob?: Blob;
+  createdAt: number;
+}
+
+interface RawStoredLayer2dRecord {
+  key: Vtuber2dLayerKey;
+  name: string;
+  data?: ArrayBuffer;
+  mimeType?: string;
+  blob?: Blob;
+}
+
+interface RawStoredPngSpriteRecord {
+  key: PngTuberSlotKey;
+  name: string;
+  data?: ArrayBuffer;
+  mimeType?: string;
+  blob?: Blob;
+}
+
+function hydrateBlob(raw: { data?: ArrayBuffer; mimeType?: string; blob?: Blob }): Blob | null {
+  if (raw.data instanceof ArrayBuffer) {
+    return new Blob([raw.data], { type: raw.mimeType || 'application/octet-stream' });
+  }
+  if (raw.blob instanceof Blob) {
+    return raw.blob;
+  }
+  return null;
+}
+
 function openAssetDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') {
     return Promise.resolve(null);
@@ -221,18 +256,32 @@ async function deleteRecord(storeName: string, key: string): Promise<void> {
   });
 }
 
-export function saveVrmAsset(id: string, fileName: string, blob: Blob): Promise<void> {
-  return putRecord<StoredVrmRecord>('vrmAvatars', {
+export async function saveVrmAsset(id: string, fileName: string, blob: Blob): Promise<void> {
+  const data = await blob.arrayBuffer();
+  return putRecord<RawStoredVrmRecord>('vrmAvatars', {
     id,
     fileName,
-    blob,
+    data,
+    mimeType: blob.type || 'model/gltf-binary',
     createdAt: Date.now(),
   });
 }
 
 export async function loadAllVrmAssets(): Promise<StoredVrmRecord[]> {
-  const list = await getAllRecords<StoredVrmRecord>('vrmAvatars');
-  return list.sort((a, b) => a.createdAt - b.createdAt);
+  const list = await getAllRecords<RawStoredVrmRecord>('vrmAvatars');
+  const hydrated: StoredVrmRecord[] = [];
+  for (const item of list) {
+    const blob = hydrateBlob(item);
+    if (blob) {
+      hydrated.push({
+        id: item.id,
+        fileName: item.fileName,
+        blob,
+        createdAt: item.createdAt,
+      });
+    }
+  }
+  return hydrated.sort((a, b) => a.createdAt - b.createdAt);
 }
 
 export function deleteVrmAsset(id: string): Promise<void> {
@@ -257,18 +306,31 @@ const LEFTOVER_SAMPLE_PNG_NAMES = new Set([
   'sample_talking_blink.svg',
 ]);
 
-export function save2dLayerAsset(key: Vtuber2dLayerKey, name: string, blob: Blob): Promise<void> {
-  return putRecord<StoredLayer2dRecord>('layers2d', { key, name, blob });
+export async function save2dLayerAsset(
+  key: Vtuber2dLayerKey,
+  name: string,
+  blob: Blob,
+): Promise<void> {
+  const data = await blob.arrayBuffer();
+  return putRecord<RawStoredLayer2dRecord>('layers2d', {
+    key,
+    name,
+    data,
+    mimeType: blob.type || 'image/png',
+  });
 }
 
 export async function loadAll2dLayerAssets(): Promise<StoredLayer2dRecord[]> {
-  const list = await getAllRecords<StoredLayer2dRecord>('layers2d');
+  const list = await getAllRecords<RawStoredLayer2dRecord>('layers2d');
   const kept: StoredLayer2dRecord[] = [];
   for (const item of list) {
     if (LEFTOVER_SAMPLE_2D_NAMES.has(item.name)) {
       void deleteRecord('layers2d', item.key);
     } else {
-      kept.push(item);
+      const blob = hydrateBlob(item);
+      if (blob) {
+        kept.push({ key: item.key, name: item.name, blob });
+      }
     }
   }
   return kept;
@@ -278,18 +340,31 @@ export function delete2dLayerAsset(key: Vtuber2dLayerKey): Promise<void> {
   return deleteRecord('layers2d', key);
 }
 
-export function savePngSpriteAsset(key: PngTuberSlotKey, name: string, blob: Blob): Promise<void> {
-  return putRecord<StoredPngSpriteRecord>('pngSprites', { key, name, blob });
+export async function savePngSpriteAsset(
+  key: PngTuberSlotKey,
+  name: string,
+  blob: Blob,
+): Promise<void> {
+  const data = await blob.arrayBuffer();
+  return putRecord<RawStoredPngSpriteRecord>('pngSprites', {
+    key,
+    name,
+    data,
+    mimeType: blob.type || 'image/png',
+  });
 }
 
 export async function loadAllPngSpriteAssets(): Promise<StoredPngSpriteRecord[]> {
-  const list = await getAllRecords<StoredPngSpriteRecord>('pngSprites');
+  const list = await getAllRecords<RawStoredPngSpriteRecord>('pngSprites');
   const kept: StoredPngSpriteRecord[] = [];
   for (const item of list) {
     if (LEFTOVER_SAMPLE_PNG_NAMES.has(item.name)) {
       void deleteRecord('pngSprites', item.key);
     } else {
-      kept.push(item);
+      const blob = hydrateBlob(item);
+      if (blob) {
+        kept.push({ key: item.key, name: item.name, blob });
+      }
     }
   }
   return kept;

@@ -24,6 +24,7 @@ interface Vtuber2dStageCanvasProps {
   cameraPresetRequest: { preset: CameraPreset; nonce: number } | null;
   onDropImageFiles: (files: File[]) => void;
   onImportClick?: () => void;
+  externalDraggingFile?: boolean;
 }
 
 const IMAGE_EXT_RE = /\.(png|webp|gif|svg|jpe?g)$/i;
@@ -151,10 +152,12 @@ export const Vtuber2dStageCanvas: React.FC<Vtuber2dStageCanvasProps> = ({
   cameraPresetRequest,
   onDropImageFiles,
   onImportClick,
+  externalDraggingFile = false,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [draggingFile, setDraggingFile] = useState(false);
+  const isDragging = draggingFile || externalDraggingFile;
 
   const settingsRef = useRef(trackingSettings);
   const modeRef = useRef(trackingMode);
@@ -589,7 +592,7 @@ export const Vtuber2dStageCanvas: React.FC<Vtuber2dStageCanvasProps> = ({
     >
       <canvas ref={canvasRef} className="block w-full h-full" />
 
-      {!Object.values(vtuber2dLayers).some(Boolean) && !draggingFile && (
+      {!Object.values(vtuber2dLayers).some(Boolean) && !isDragging && (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
           <div
             onMouseDown={(e) => e.stopPropagation()}
@@ -614,7 +617,7 @@ export const Vtuber2dStageCanvas: React.FC<Vtuber2dStageCanvasProps> = ({
         </div>
       )}
 
-      {draggingFile && (
+      {isDragging && (
         <div className="pointer-events-none absolute inset-4 z-30 rounded-xl border border-dashed border-line-focus bg-surface/95 flex flex-col items-center justify-center gap-2">
           <div className="h-10 w-10 rounded-lg border border-line bg-subtle flex items-center justify-center text-ink-strong">
             <Upload size={18} strokeWidth={1.75} />

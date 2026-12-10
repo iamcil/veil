@@ -58,6 +58,7 @@ import {
   saveStudioPrefs,
   saveVrmAsset,
 } from './lib/storage';
+import { pickFilesNative, readFileFromPath, subscribeDragDrop } from './lib/tauri';
 
 function match2dLayerKey(fileName: string): Vtuber2dLayerKey {
   const n = fileName.toLowerCase();
@@ -104,6 +105,11 @@ export function App() {
     initialPrefs.advancedSection,
   );
   const [keybindsOpen, setKeybindsOpen] = useState(false);
+  const [tauriDraggingFile, setTauriDraggingFile] = useState(false);
+  const studioModeRef = useRef<StudioMode>(studioMode);
+  useEffect(() => {
+    studioModeRef.current = studioMode;
+  }, [studioMode]);
 
   // Stage-level hidden inputs for empty-state Import buttons
   const stageVrmInputRef = useRef<HTMLInputElement | null>(null);
@@ -705,6 +711,120 @@ export function App() {
     });
   }, []);
 
+  const handleStageImportVrm = useCallback(async () => {
+    try {
+      const files = await pickFilesNative({
+        title: 'Import VRM Model',
+        multiple: false,
+        filters: [{ name: 'VRM Avatar', extensions: ['vrm'] }],
+      });
+      if (files === null) {
+        stageVrmInputRef.current?.click();
+      } else if (files[0]) {
+        void handleImportVrmFile(files[0]);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to open VRM file.';
+      setVrmError(msg);
+      addLog('error', 'VRM', 'Failed to import VRM file', msg);
+    }
+  }, [handleImportVrmFile]);
+
+  const handleStageImport2d = useCallback(async () => {
+    try {
+      const files = await pickFilesNative({
+        title: 'Import 2D Avatar Layers',
+        multiple: true,
+        filters: [{ name: 'Images', extensions: ['png', 'webp', 'gif', 'svg', 'jpg', 'jpeg'] }],
+      });
+      if (files === null) {
+        stage2dInputRef.current?.click();
+      } else if (files.length > 0) {
+        handleImport2dFiles(files);
+      }
+    } catch (err) {
+      addLog('error', 'System', 'Failed to import 2D layers', err instanceof Error ? err.message : String(err));
+    }
+  }, [handleImport2dFiles]);
+
+  const handleStageImportPng = useCallback(async () => {
+    try {
+      const files = await pickFilesNative({
+        title: 'Import PNGTuber Sprites',
+        multiple: true,
+        filters: [{ name: 'Images', extensions: ['png', 'webp', 'gif', 'svg', 'jpg', 'jpeg'] }],
+      });
+      if (files === null) {
+        stagePngInputRef.current?.click();
+      } else if (files.length > 0) {
+        handleImportPngFiles(files);
+      }
+    } catch (err) {
+      addLog('error', 'System', 'Failed to import PNG sprites', err instanceof Error ? err.message : String(err));
+    }
+  }, [handleImportPngFiles]);
+
+  // Cross-platform Tauri native drag-and-drop (Linux, Windows, macOS)
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+
+    void subscribeDragDrop({
+      onDragChange: (dragging) => {
+        if (!disposed) setTauriDraggingFile(dragging);
+      },
+      onDropPaths: async (paths) => {
+        if (disposed || paths.length === 0) return;
+        try {
+          const vrmPaths = paths.filter((p) => /\.vrm$/i.test(p));
+          const imagePaths = paths.filter((p) => /\.(png|webp|gif|svg|jpe?g)$/i.test(p));
+
+          if (vrmPaths.length > 0) {
+            const file = await readFileFromPath(vrmPaths[0]);
+            if (studioModeRef.current !== '3d') {
+              setStudioMode('3d');
+            }
+            void handleImportVrmFile(file);
+            return;
+          }
+
+          if (imagePaths.length > 0) {
+            const files = await Promise.all(imagePaths.map((p) => readFileFromPath(p)));
+            if (studioModeRef.current === 'png') {
+              handleImportPngFiles(files);
+            } else {
+              if (studioModeRef.current !== '2d') {
+                setStudioMode('2d');
+              }
+              handleImport2dFiles(files);
+            }
+            return;
+          }
+
+          const fallbackFile = await readFileFromPath(paths[0]);
+          if (studioModeRef.current === '3d') {
+            void handleImportVrmFile(fallbackFile);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unable to read dropped file.';
+          setVrmError(msg);
+          addLog('error', 'System', 'Drag-and-drop import failed', msg);
+        }
+      },
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [handleImport2dFiles, handleImportPngFiles, handleImportVrmFile]);
+
   const handleResetPose = useCallback(() => {
     if (studioMode === '3d') {
       activeRig?.resetPose();
@@ -978,7 +1098,7 @@ export function App() {
       <input
         ref={stageVrmInputRef}
         type="file"
-        accept=".vrm,model/gltf-binary"
+        accept=".vrm"
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (file) void handleImportVrmFile(file);
@@ -1024,7 +1144,8 @@ export function App() {
               cameraPresetRequest={cameraPresetRequest}
               onDropVrmFile={handleImportVrmFile}
               vrmLoading={vrmLoading}
-              onImportClick={() => stageVrmInputRef.current?.click()}
+              onImportClick={() => void handleStageImportVrm()}
+              externalDraggingFile={tauriDraggingFile}
             />
           )}
 
@@ -1040,7 +1161,8 @@ export function App() {
               onChangeVtuber2dSettings={setVtuber2dSettings}
               cameraPresetRequest={cameraPresetRequest}
               onDropImageFiles={handleImport2dFiles}
-              onImportClick={() => stage2dInputRef.current?.click()}
+              onImportClick={() => void handleStageImport2d()}
+              externalDraggingFile={tauriDraggingFile}
             />
           )}
 
@@ -1057,7 +1179,8 @@ export function App() {
               onChangePngSettings={setPngSettings}
               cameraPresetRequest={cameraPresetRequest}
               onDropSpriteFiles={handleImportPngFiles}
-              onImportClick={() => stagePngInputRef.current?.click()}
+              onImportClick={() => void handleStageImportPng()}
+              externalDraggingFile={tauriDraggingFile}
             />
           )}
 

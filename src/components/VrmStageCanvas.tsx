@@ -24,6 +24,7 @@ interface VrmStageCanvasProps {
   onDropVrmFile: (file: File) => void;
   vrmLoading?: boolean;
   onImportClick?: () => void;
+  externalDraggingFile?: boolean;
 }
 
 function createContactShadowTexture(): THREE.CanvasTexture {
@@ -105,10 +106,12 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
   onDropVrmFile,
   vrmLoading = false,
   onImportClick,
+  externalDraggingFile = false,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [contextLost, setContextLost] = useState(false);
   const [draggingFile, setDraggingFile] = useState(false);
+  const isDragging = draggingFile || externalDraggingFile;
 
   const rigRef = useRef<VrmRigAdapter | null>(rig);
   const trackingSettingsRef = useRef<TrackingSettings>(trackingSettings);
@@ -600,7 +603,7 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
         </div>
       )}
 
-      {!rig && !draggingFile && !contextLost && (
+      {!rig && !isDragging && !contextLost && (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
           <div className="pointer-events-auto w-full max-w-64 rounded-xl border border-line bg-surface-glass backdrop-blur-md p-5 flex flex-col items-center text-center gap-3">
             <div className="h-9 w-9 rounded-lg border border-line bg-subtle flex items-center justify-center text-ink-strong">
@@ -628,7 +631,7 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
         </div>
       )}
 
-      {draggingFile && (
+      {isDragging && (
         <div className="pointer-events-none absolute inset-4 z-30 rounded-xl border border-dashed border-line-focus bg-surface/95 flex flex-col items-center justify-center gap-2">
           <div className="h-10 w-10 rounded-lg border border-line bg-subtle flex items-center justify-center text-ink-strong">
             <Upload size={18} strokeWidth={1.75} />

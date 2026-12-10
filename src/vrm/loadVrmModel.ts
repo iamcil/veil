@@ -5,18 +5,17 @@ import { addLog } from '../lib/logger';
 
 export async function loadVrmFromFile(file: File, existingId?: string): Promise<VrmRigAdapter> {
   addLog('info', 'VRM', `Loading "${file.name}" (${(file.size / 1024 / 1024).toFixed(2)} MB)...`);
-  const objectUrl = URL.createObjectURL(file);
 
   const loader = new GLTFLoader();
   loader.crossOrigin = 'anonymous';
   loader.register((parser) => new VRMLoaderPlugin(parser));
 
   try {
-    const gltf = await loader.loadAsync(objectUrl);
+    const buffer = await file.arrayBuffer();
+    const gltf = await loader.parseAsync(buffer, '');
     const vrm = gltf.userData.vrm;
 
     if (!vrm) {
-      URL.revokeObjectURL(objectUrl);
       throw new Error('The selected file does not contain valid VRM humanoid metadata.');
     }
 
@@ -31,7 +30,7 @@ export async function loadVrmFromFile(file: File, existingId?: string): Promise<
     }
 
     const id = existingId || `vrm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const rig = wrapPixivVrm(vrm, id, file.name, objectUrl);
+    const rig = wrapPixivVrm(vrm, id, file.name);
 
     addLog(
       'success',
@@ -42,7 +41,6 @@ export async function loadVrmFromFile(file: File, existingId?: string): Promise<
 
     return rig;
   } catch (err) {
-    URL.revokeObjectURL(objectUrl);
     const msg = err instanceof Error ? err.message : 'Failed to parse VRM model.';
     addLog('error', 'VRM', `Failed to load "${file.name}"`, msg);
     throw err instanceof Error ? err : new Error(msg);

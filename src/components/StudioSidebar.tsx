@@ -43,6 +43,8 @@ import {
   Vtuber2dLayers,
   Vtuber2dSettings,
 } from '../types/vtuber';
+import { pickFilesNative } from '../lib/tauri';
+import { addLog } from '../lib/logger';
 
 interface StudioSidebarProps {
   open: boolean;
@@ -238,6 +240,93 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
     e.target.value = '';
   };
 
+  const handleChooseVrmClick = async () => {
+    try {
+      const files = await pickFilesNative({
+        title: 'Import VRM Model',
+        multiple: false,
+        filters: [{ name: 'VRM Avatar', extensions: ['vrm'] }],
+      });
+      if (files === null) {
+        fileInputRef.current?.click();
+      } else if (files[0]) {
+        onImportVrmFile(files[0]);
+      }
+    } catch (err) {
+      addLog('error', 'VRM', 'Native file picker failed', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleChooseBulk2dClick = async () => {
+    try {
+      const files = await pickFilesNative({
+        title: 'Import 2D Avatar Layers',
+        multiple: true,
+        filters: [{ name: 'Images', extensions: ['png', 'webp', 'gif', 'svg', 'jpg', 'jpeg'] }],
+      });
+      if (files === null) {
+        bulk2dInputRef.current?.click();
+      } else if (files.length > 0) {
+        onImport2dFiles(files);
+      }
+    } catch (err) {
+      addLog('error', 'System', 'Native 2D layer picker failed', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleChooseSingle2dClick = async (key: Vtuber2dLayerKey) => {
+    try {
+      const files = await pickFilesNative({
+        title: 'Select 2D Layer Image',
+        multiple: false,
+        filters: [{ name: 'Images', extensions: ['png', 'webp', 'gif', 'svg', 'jpg', 'jpeg'] }],
+      });
+      if (files === null) {
+        pending2dLayerRef.current = key;
+        layer2dInputRef.current?.click();
+      } else if (files[0]) {
+        onUpload2dLayer(key, files[0]);
+      }
+    } catch (err) {
+      addLog('error', 'System', 'Native 2D layer picker failed', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleChooseBulkPngClick = async () => {
+    try {
+      const files = await pickFilesNative({
+        title: 'Import PNGTuber Sprites',
+        multiple: true,
+        filters: [{ name: 'Images', extensions: ['png', 'webp', 'gif', 'svg', 'jpg', 'jpeg'] }],
+      });
+      if (files === null) {
+        bulkPngInputRef.current?.click();
+      } else if (files.length > 0) {
+        onImportPngFiles(files);
+      }
+    } catch (err) {
+      addLog('error', 'System', 'Native PNG sprite picker failed', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleChooseSinglePngClick = async (key: PngTuberSlotKey) => {
+    try {
+      const files = await pickFilesNative({
+        title: 'Select PNGTuber Sprite',
+        multiple: false,
+        filters: [{ name: 'Images', extensions: ['png', 'webp', 'gif', 'svg', 'jpg', 'jpeg'] }],
+      });
+      if (files === null) {
+        pendingPngSlotRef.current = key;
+        pngInputRef.current?.click();
+      } else if (files[0]) {
+        onUploadPngSprite(key, files[0]);
+      }
+    } catch (err) {
+      addLog('error', 'System', 'Native PNG sprite picker failed', err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleCopySchema = async () => {
     try {
       await navigator.clipboard.writeText(BRIDGE_SCHEMA_SAMPLE);
@@ -324,7 +413,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".vrm,model/gltf-binary"
+                  accept=".vrm"
                   onChange={handleFileChange}
                   className="hidden"
                 />
@@ -334,7 +423,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                   size="sm"
                   className="w-full"
                   loading={vrmLoading}
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => void handleChooseVrmClick()}
                 >
                   <FolderOpen size={13} strokeWidth={1.75} />
                   <span>{activeAvatar ? 'Import Another .vrm' : 'Choose .vrm File'}</span>
@@ -425,7 +514,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                   variant={Object.values(vtuber2dLayers).some(Boolean) ? 'outline' : 'primary'}
                   size="sm"
                   className="w-full"
-                  onClick={() => bulk2dInputRef.current?.click()}
+                  onClick={() => void handleChooseBulk2dClick()}
                 >
                   <FolderOpen size={13} strokeWidth={1.75} />
                   <span>Import 2D</span>
@@ -462,10 +551,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                           <Button
                             variant={key === 'head' && !asset ? 'primary' : 'outline'}
                             size="sm"
-                            onClick={() => {
-                              pending2dLayerRef.current = key;
-                              layer2dInputRef.current?.click();
-                            }}
+                            onClick={() => void handleChooseSingle2dClick(key)}
                             className="h-6 px-2 text-2xs"
                           >
                             {asset ? 'Swap' : 'Upload'}
@@ -531,7 +617,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                   variant={Object.values(pngSprites).some(Boolean) ? 'outline' : 'primary'}
                   size="sm"
                   className="w-full"
-                  onClick={() => bulkPngInputRef.current?.click()}
+                  onClick={() => void handleChooseBulkPngClick()}
                 >
                   <FolderOpen size={13} strokeWidth={1.75} />
                   <span>Import PNG</span>
@@ -568,10 +654,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                           <Button
                             variant={key === 'idle' && !asset ? 'primary' : 'outline'}
                             size="sm"
-                            onClick={() => {
-                              pendingPngSlotRef.current = key;
-                              pngInputRef.current?.click();
-                            }}
+                            onClick={() => void handleChooseSinglePngClick(key)}
                             className="h-7 px-2.5 text-2xs"
                           >
                             {asset ? 'Swap' : 'Upload'}
