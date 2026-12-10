@@ -471,6 +471,11 @@ export class WebcamTracker {
   private loggedFirstFace = false;
   private loggedFirstHand = false;
   private loggedFirstBody = false;
+  private loggedFirstVideoFrame = false;
+  private loggedStaticCurrentTime = false;
+  private stalledTicks = 0;
+  private sameTimeTicks = 0;
+  private probeCanvas: HTMLCanvasElement | null = null;
 
   // Adaptive inference scheduler & cached blendshape indices
   private frameIndex = 0;
@@ -586,24 +591,71 @@ export class WebcamTracker {
     this.stopCamera();
     const origin = typeof window !== 'undefined' ? window.location.origin : 'unknown';
     const secure = typeof window !== 'undefined' ? window.isSecureContext : false;
-    addLog(
-      'info',
-      'Camera',
-      deviceId ? `Requesting camera device ${deviceId.slice(0, 8)}...` : 'Requesting default camera...',
-      `origin=${origin}, secureContext=${secure}, hasMediaDevices=${Boolean(navigator.mediaDevices)}`,
-    );
+    const isLinux =
+      typeof navigator !== 'undefined' && /linux/i.test(navigator.userAgent || '');
 
-    const constraints: MediaStreamConstraints = {
+    try {
+      const preDevices = await navigator.mediaDevices.enumerateDevices();
+      const videoInputs = preDevices.filter((d) => d.kind === 'videoinput');
+      const devSummary = videoInputs
+        .map((d, idx) => `#${idx}:${d.label || 'unlabeled'}(${d.deviceId ? d.deviceId.slice(0, 8) : 'empty'})`)
+        .join(', ');
+      addLog(
+        'info',
+        'Camera',
+        deviceId ? `Requesting camera device ${deviceId.slice(0, 8)}...` : 'Requesting default camera...',
+        `origin=${origin}, secureContext=${secure}, videoInputs=${videoInputs.length} [${devSummary || 'none'}]`,
+      );
+    } catch (enumErr) {
+      addLog(
+        'info',
+        'Camera',
+        deviceId ? `Requesting camera device ${deviceId.slice(0, 8)}...` : 'Requesting default camera...',
+        `origin=${origin}, secureContext=${secure}, pre-enum failed=${enumErr instanceof Error ? enumErr.message : String(enumErr)}`,
+      );
+    }
+
+    const primaryVideoConstraints: MediaTrackConstraints | boolean = deviceId
+      ? { deviceId: { exact: deviceId }, width: { ideal: 640 }, height: { ideal: 480 } }
+      : isLinux
+        ? { width: { ideal: 640 }, height: { ideal: 480 } }
+        : { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' };
+
+    const primaryConstraints: MediaStreamConstraints = {
       audio: false,
-      video: deviceId
-        ? { deviceId: { exact: deviceId }, width: { ideal: 640 }, height: { ideal: 480 } }
-        : { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+      video: primaryVideoConstraints,
     };
+
+    const waitTimer = window.setTimeout(() => {
+      addLog(
+        'warn',
+        'Camera',
+        'Still waiting for getUserMedia() after 4s...',
+        'WebKitGTK/GStreamer or PipeWire desktop portal may be stalled or waiting for device lock.',
+      );
+    }, 4000);
 
     let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia(constraints);
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(primaryConstraints);
+      } catch (primaryErr) {
+        const errName = primaryErr instanceof Error ? primaryErr.name : 'UnknownError';
+        const errMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+        addLog(
+          'warn',
+          'Camera',
+          `Primary getUserMedia constraints failed (${errName}), retrying minimal constraints...`,
+          errMsg,
+        );
+        const fallbackConstraints: MediaStreamConstraints = {
+          audio: false,
+          video: deviceId ? { deviceId: { exact: deviceId } } : true,
+        };
+        stream = await navigator.mediaDevices.getUserMedia(fallbackConstraints);
+      }
     } catch (err) {
+      window.clearTimeout(waitTimer);
       let videoInputsSummary: string;
       try {
         const devices = await navigator.mediaDevices.enumerateDevices();
@@ -622,30 +674,81 @@ export class WebcamTracker {
       );
       throw err;
     }
+    window.clearTimeout(waitTimer);
+
+    const track = stream.getVideoTracks()[0];
+    const settings = track?.getSettings?.();
+    addLog(
+      'info',
+      'Camera',
+      `getUserMedia resolved (${stream.getVideoTracks().length} video track(s))`,
+      `label="${track?.label || 'unknown'}", readyState=${track?.readyState}, muted=${track?.muted}, enabled=${track?.enabled}, settings=${settings?.width ?? '?'}x${settings?.height ?? '?'}@${settings?.frameRate ?? '?'}`,
+    );
+
+    if (track) {
+      track.onmute = () => addLog('warn', 'Camera', 'Video track muted by OS/pipeline.');
+      track.onunmute = () => addLog('info', 'Camera', 'Video track unmuted.');
+      track.onended = () => addLog('warn', 'Camera', 'Video track ended unexpectedly.');
+    }
 
     this.stream = stream;
     this.video = videoEl;
     videoEl.srcObject = stream;
-    await videoEl.play();
+
+    addLog('info', 'Camera', 'Starting video playback...');
+    const playTimer = window.setTimeout(() => {
+      addLog(
+        'warn',
+        'Camera',
+        'video.play() still pending after 4s...',
+        `readyState=${videoEl.readyState}, networkState=${videoEl.networkState}, size=${videoEl.videoWidth}x${videoEl.videoHeight}`,
+      );
+    }, 4000);
+
+    try {
+      await videoEl.play();
+    } finally {
+      window.clearTimeout(playTimer);
+    }
+
+    addLog(
+      'info',
+      'Camera',
+      'video.play() resolved',
+      `readyState=${videoEl.readyState}, size=${videoEl.videoWidth}x${videoEl.videoHeight}, paused=${videoEl.paused}, currentTime=${videoEl.currentTime.toFixed(3)}`,
+    );
 
     if (videoEl.videoWidth === 0) {
       await new Promise<void>((resolve) => {
         const onMeta = () => {
           videoEl.removeEventListener('loadedmetadata', onMeta);
+          videoEl.removeEventListener('loadeddata', onMeta);
           resolve();
         };
         videoEl.addEventListener('loadedmetadata', onMeta);
-        window.setTimeout(resolve, 600);
+        videoEl.addEventListener('loadeddata', onMeta);
+        window.setTimeout(resolve, 1200);
       });
+      if (videoEl.videoWidth === 0) {
+        addLog(
+          'warn',
+          'Camera',
+          'Video dimensions still 0x0 after metadata wait',
+          `readyState=${videoEl.readyState}, trackState=${track?.readyState}, muted=${track?.muted}`,
+        );
+      }
     }
 
     this.loggedFirstFace = false;
     this.loggedFirstHand = false;
     this.loggedFirstBody = false;
+    this.loggedFirstVideoFrame = false;
+    this.loggedStaticCurrentTime = false;
+    this.stalledTicks = 0;
+    this.sameTimeTicks = 0;
     this.lastVideoTime = -1;
     this.resetFilters();
 
-    const track = stream.getVideoTracks()[0];
     addLog(
       'success',
       'Camera',
@@ -681,6 +784,10 @@ export class WebcamTracker {
     this.lastVideoTime = -1;
     this.frameIndex = 0;
     this.avgDetectMs = 0;
+    this.loggedFirstVideoFrame = false;
+    this.loggedStaticCurrentTime = false;
+    this.stalledTicks = 0;
+    this.sameTimeTicks = 0;
     this.lastFaceLandmarks = null;
     this.lastHandLandmarks = null;
     this.lastPoseLandmarks = null;
@@ -688,6 +795,63 @@ export class WebcamTracker {
     this.lastLeftHandAt = 0;
     this.lastRightHandAt = 0;
     this.lastBodyDetectedAt = 0;
+  }
+
+  private inspectFirstVideoFrame(video: HTMLVideoElement): void {
+    if (this.loggedFirstVideoFrame) return;
+    this.loggedFirstVideoFrame = true;
+    try {
+      if (!this.probeCanvas) {
+        this.probeCanvas = document.createElement('canvas');
+        this.probeCanvas.width = 8;
+        this.probeCanvas.height = 8;
+      }
+      const pCtx = this.probeCanvas.getContext('2d');
+      if (!pCtx) return;
+      pCtx.drawImage(video, 0, 0, 8, 8);
+      const data = pCtx.getImageData(0, 0, 8, 8).data;
+      let minLuma = 255;
+      let maxLuma = 0;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      const pixels = data.length / 4;
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        sumR += r;
+        sumG += g;
+        sumB += b;
+        const luma = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+        if (luma < minLuma) minLuma = luma;
+        if (luma > maxLuma) maxLuma = luma;
+      }
+      if (maxLuma - minLuma <= 2) {
+        const avgR = Math.round(sumR / pixels);
+        const avgG = Math.round(sumG / pixels);
+        const avgB = Math.round(sumB / pixels);
+        addLog(
+          'warn',
+          'Camera',
+          `First video frame (${video.videoWidth}×${video.videoHeight}) is uniform solid color rgb(${avgR},${avgG},${avgB})`,
+          'GStreamer/PipeWire delivered a flat frame. Check camera device selection in Advanced or PipeWire/libcamera permissions.',
+        );
+      } else {
+        addLog(
+          'success',
+          'Camera',
+          `Live video frames flowing (${video.videoWidth}×${video.videoHeight}, luma ${minLuma}..${maxLuma}).`,
+        );
+      }
+    } catch (err) {
+      addLog(
+        'warn',
+        'Camera',
+        'Could not inspect decoded video frame pixels',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
 
   processFrame(
@@ -705,15 +869,48 @@ export class WebcamTracker {
   ): boolean {
     const video = this.video;
     if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+      if (video) {
+        this.stalledTicks++;
+        if (this.stalledTicks === 60 || (this.stalledTicks > 60 && this.stalledTicks % 240 === 0)) {
+          const track = this.stream?.getVideoTracks()[0];
+          addLog(
+            'warn',
+            'Camera',
+            `Waiting for decoded frames (tick=${this.stalledTicks})`,
+            `readyState=${video.readyState}, size=${video.videoWidth}x${video.videoHeight}, paused=${video.paused}, currentTime=${video.currentTime.toFixed(3)}, trackState=${track?.readyState}, muted=${track?.muted}`,
+          );
+        }
+      }
       return false;
     }
-
-    if (video.currentTime === this.lastVideoTime) {
-      return false;
-    }
-    this.lastVideoTime = video.currentTime;
+    this.stalledTicks = 0;
 
     const perfNow = performance.now();
+    if (video.currentTime === this.lastVideoTime) {
+      this.sameTimeTicks++;
+      const track = this.stream?.getVideoTracks()[0];
+      if (this.sameTimeTicks >= 3 && !video.paused && track?.readyState === 'live') {
+        if (perfNow - this.lastTimestampMs < 32) {
+          return false;
+        }
+        if (!this.loggedStaticCurrentTime) {
+          this.loggedStaticCurrentTime = true;
+          addLog(
+            'warn',
+            'Camera',
+            `video.currentTime remained static (${video.currentTime.toFixed(3)}); using live 30fps cadence.`,
+          );
+        }
+      } else {
+        return false;
+      }
+    } else {
+      this.sameTimeTicks = 0;
+      this.lastVideoTime = video.currentTime;
+    }
+
+    this.inspectFirstVideoFrame(video);
+
     const tSec = perfNow / 1000;
     const tsMs = Math.max(this.lastTimestampMs + 1, Math.round(perfNow));
     this.lastTimestampMs = tsMs;

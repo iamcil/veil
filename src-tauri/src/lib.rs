@@ -88,8 +88,9 @@ fn configure_linux_media_permissions<R: tauri::Runtime>(window: &tauri::WebviewW
 
         if let Some(settings) = WebViewExt::settings(&wv) {
             settings.set_enable_media_stream(true);
+            settings.set_media_playback_requires_user_gesture(false);
             eprintln!(
-                "[veil] [INFO] [Linux] Enabled WebKitGTK enable-media-stream on window \"{label}\""
+                "[veil] [INFO] [Linux] Enabled WebKitGTK enable-media-stream & autoplay on window \"{label}\""
             );
         } else {
             eprintln!(
@@ -153,11 +154,17 @@ fn configure_linux_media_permissions<R: tauri::Runtime>(window: &tauri::WebviewW
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
+    let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "none".into());
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| "none".into());
     eprintln!(
-        "[veil] [INFO] [Runtime] Starting Veil v{} on {} (debug={})",
+        "[veil] [INFO] [Runtime] Starting Veil v{} on {} (debug={}, session={}, wayland={}, x11={})",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
-        cfg!(debug_assertions)
+        cfg!(debug_assertions),
+        session_type,
+        wayland,
+        display
     );
 
     tauri::Builder::default()

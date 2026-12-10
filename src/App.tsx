@@ -1311,12 +1311,13 @@ function StudioApp() {
       }`}
       style={uiZoom !== 1 ? { zoom: uiZoom } : undefined}
     >
-      {/* Keep video element actively decoded offscreen when camera is permitted */}
+      {/* Keep video element inside viewport so WebKitGTK/browsers actively decode frames */}
       <video
         ref={videoElRef}
+        autoPlay
         playsInline
         muted
-        className="pointer-events-none fixed -left-[9999px] top-0 w-16 h-12 opacity-0"
+        className="pointer-events-none fixed bottom-0 right-0 w-px h-px opacity-[0.01]"
       />
 
       {/* Desktop Window Title Bar (active only inside Tauri runtime) */}
