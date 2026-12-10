@@ -150,13 +150,20 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
 
     let rendererLabel = 'Unknown GPU';
     const isSoftwareGl = (() => {
+      const cached = (window as unknown as { __veilSoftwareWebgl?: boolean }).__veilSoftwareWebgl;
+      if (typeof cached === 'boolean') return cached;
       const gl = document.createElement('canvas').getContext('webgl2');
-      if (!gl) return true;
+      if (!gl) {
+        (window as unknown as { __veilSoftwareWebgl?: boolean }).__veilSoftwareWebgl = true;
+        return true;
+      }
       const ext = gl.getExtension('WEBGL_debug_renderer_info');
       const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
       rendererLabel = String(gl.getParameter(param));
       gl.getExtension('WEBGL_lose_context')?.loseContext();
-      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(rendererLabel);
+      const sw = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(rendererLabel);
+      (window as unknown as { __veilSoftwareWebgl?: boolean }).__veilSoftwareWebgl = sw;
+      return sw;
     })();
 
     addLog(

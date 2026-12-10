@@ -1604,7 +1604,7 @@ function StudioApp() {
                     </IconButton>
                   </div>
                 </div>
-                <div className="relative w-full bg-subtle overflow-hidden">
+                <div className="relative w-full min-h-[117px] bg-subtle overflow-hidden">
                   <video
                     ref={bindPreviewVideo}
                     autoPlay

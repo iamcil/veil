@@ -492,12 +492,21 @@ export class WebcamTracker {
   private loggedFirstBody = false;
   private liveFrameConfirmed = false;
   private frameReadbackOpaque = true;
+  private initPromise: Promise<void> | null = null;
   private trackProbeStarted = false;
   private usingTrackProcessor = false;
   private trackProcessorStop: (() => void) | null = null;
   private bitmapProbeStarted = false;
   private usingBitmapFallback = false;
   private bitmapLoopStop: (() => void) | null = null;
+  private imageCaptureProbeStarted = false;
+  private usingImageCaptureFallback = false;
+  private imageCaptureLoopStop: (() => void) | null = null;
+  private webglProbeStarted = false;
+  private usingWebglFallback = false;
+  private glFrameCanvas: HTMLCanvasElement | null = null;
+  private glFrameDraw: ((video: HTMLVideoElement, w: number, h: number) => boolean) | null = null;
+  private glFrameDispose: (() => void) | null = null;
   private frameCanvas: HTMLCanvasElement | null = null;
   private frameCanvasReady = false;
   private frameCanvasUpdated = false;
@@ -555,21 +564,44 @@ export class WebcamTracker {
 
   private detectSoftwareWebGL(): boolean {
     try {
+      const cached = (window as unknown as { __veilSoftwareWebgl?: boolean }).__veilSoftwareWebgl;
+      if (typeof cached === 'boolean') return cached;
       const gl = document.createElement('canvas').getContext('webgl2');
       if (!gl) return true;
       const ext = gl.getExtension('WEBGL_debug_renderer_info');
       const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
       const rendererLabel = String(gl.getParameter(param));
       gl.getExtension('WEBGL_lose_context')?.loseContext();
-      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(rendererLabel);
+      const sw = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(rendererLabel);
+      (window as unknown as { __veilSoftwareWebgl?: boolean }).__veilSoftwareWebgl = sw;
+      return sw;
     } catch {
       return true;
     }
   }
 
+  private withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`));
+      }, ms);
+      promise.then(
+        (val) => {
+          window.clearTimeout(timer);
+          resolve(val);
+        },
+        (err) => {
+          window.clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+  }
+
   private async createLandmarkers(
     vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>,
     preferCpu: boolean,
+    onProgress?: (msg: string) => void,
   ): Promise<{
     face: FaceLandmarker;
     hand: HandLandmarker;
@@ -579,15 +611,19 @@ export class WebcamTracker {
     let anyCpu = preferCpu;
     const loadWithFallback = async <T>(
       label: string,
+      progressLabel: string,
       factory: (delegate: 'GPU' | 'CPU') => Promise<T>,
     ): Promise<T> => {
+      onProgress?.(progressLabel);
       if (preferCpu) {
+        addLog('info', 'Tracker', `Loading ${label} (CPU delegate)...`);
         const res = await factory('CPU');
         addLog('success', 'Tracker', `${label} ready (CPU delegate).`);
         return res;
       }
       try {
-        const res = await factory('GPU');
+        addLog('info', 'Tracker', `Loading ${label} (GPU delegate)...`);
+        const res = await this.withTimeout(factory('GPU'), 15000, `${label} GPU init`);
         addLog('success', 'Tracker', `${label} ready (GPU delegate).`);
         return res;
       } catch (gpuErr) {
@@ -604,37 +640,39 @@ export class WebcamTracker {
       }
     };
 
-    const [face, hand, pose] = await Promise.all([
-      loadWithFallback('FaceLandmarker', (delegate) =>
-        FaceLandmarker.createFromOptions(vision, {
-          baseOptions: { modelAssetPath: FACE_MODEL_URL, delegate },
-          outputFaceBlendshapes: true,
-          outputFacialTransformationMatrixes: true,
-          runningMode: 'VIDEO',
-          numFaces: 1,
-        }),
-      ),
-      loadWithFallback('HandLandmarker', (delegate) =>
-        HandLandmarker.createFromOptions(vision, {
-          baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate },
-          runningMode: 'VIDEO',
-          numHands: 2,
-          minHandDetectionConfidence: 0.5,
-          minHandPresenceConfidence: 0.45,
-          minTrackingConfidence: 0.45,
-        }),
-      ),
-      loadWithFallback('PoseLandmarker', (delegate) =>
-        PoseLandmarker.createFromOptions(vision, {
-          baseOptions: { modelAssetPath: POSE_MODEL_URL, delegate },
-          runningMode: 'VIDEO',
-          numPoses: 1,
-          minPoseDetectionConfidence: 0.5,
-          minPosePresenceConfidence: 0.5,
-          minTrackingConfidence: 0.5,
-        }),
-      ),
-    ]);
+    // Initialize sequentially: MediaPipe VisionTaskRunner mutates global self.ModuleFactory
+    // during WASM script loading, so concurrent Promise.all calls can race or stall WebKitGTK.
+    const face = await loadWithFallback('FaceLandmarker', 'Loading face model...', (delegate) =>
+      FaceLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: FACE_MODEL_URL, delegate },
+        outputFaceBlendshapes: true,
+        outputFacialTransformationMatrixes: true,
+        runningMode: 'VIDEO',
+        numFaces: 1,
+      }),
+    );
+
+    const hand = await loadWithFallback('HandLandmarker', 'Loading hand model...', (delegate) =>
+      HandLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate },
+        runningMode: 'VIDEO',
+        numHands: 2,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.45,
+        minTrackingConfidence: 0.45,
+      }),
+    );
+
+    const pose = await loadWithFallback('PoseLandmarker', 'Loading body model...', (delegate) =>
+      PoseLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: POSE_MODEL_URL, delegate },
+        runningMode: 'VIDEO',
+        numPoses: 1,
+        minPoseDetectionConfidence: 0.5,
+        minPosePresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5,
+      }),
+    );
 
     return { face, hand, pose, delegate: anyCpu ? 'CPU' : 'GPU' };
   }
@@ -683,40 +721,56 @@ export class WebcamTracker {
 
   async init(onProgress?: (msg: string) => void): Promise<void> {
     if (this.initialized) return;
+    if (this.initPromise) {
+      await this.initPromise;
+      return;
+    }
 
-    onProgress?.('Loading tracking runtime...');
-    addLog('info', 'Tracker', 'Loading MediaPipe WASM fileset from /mediapipe/wasm...');
-    let vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>;
+    const runInit = async () => {
+      onProgress?.('Loading tracking runtime...');
+      addLog('info', 'Tracker', 'Loading MediaPipe WASM fileset from /mediapipe/wasm...');
+      let vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>;
+      try {
+        vision = await FilesetResolver.forVisionTasks('/mediapipe/wasm');
+      } catch (localErr) {
+        addLog(
+          'warn',
+          'Tracker',
+          'Local MediaPipe WASM fileset failed, falling back to CDN...',
+          localErr instanceof Error ? localErr.message : String(localErr),
+        );
+        vision = await FilesetResolver.forVisionTasks(
+          'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm',
+        );
+      }
+      this.vision = vision;
+      addLog('success', 'Tracker', 'MediaPipe WASM runtime loaded.');
+
+      const preferCpu = this.detectSoftwareWebGL();
+      if (preferCpu) {
+        addLog('info', 'Tracker', 'Software WebGL detected; using MediaPipe CPU delegate.');
+      }
+
+      const { face, hand, pose, delegate } = await this.createLandmarkers(
+        vision,
+        preferCpu,
+        onProgress,
+      );
+
+      this.faceLandmarker = face;
+      this.handLandmarker = hand;
+      this.poseLandmarker = pose;
+      this.activeDelegate = delegate;
+      this.zeroDetectionFrames = 0;
+      this.initialized = true;
+    };
+
+    this.initPromise = runInit();
     try {
-      vision = await FilesetResolver.forVisionTasks('/mediapipe/wasm');
-    } catch (localErr) {
-      addLog(
-        'warn',
-        'Tracker',
-        'Local MediaPipe WASM fileset failed, falling back to CDN...',
-        localErr instanceof Error ? localErr.message : String(localErr),
-      );
-      vision = await FilesetResolver.forVisionTasks(
-        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm',
-      );
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
     }
-    this.vision = vision;
-    addLog('success', 'Tracker', 'MediaPipe WASM runtime loaded.');
-
-    const preferCpu = this.detectSoftwareWebGL();
-    if (preferCpu) {
-      addLog('info', 'Tracker', 'Software WebGL detected; using MediaPipe CPU delegate.');
-    }
-
-    onProgress?.('Loading face, hand & body models...');
-    const { face, hand, pose, delegate } = await this.createLandmarkers(vision, preferCpu);
-
-    this.faceLandmarker = face;
-    this.handLandmarker = hand;
-    this.poseLandmarker = pose;
-    this.activeDelegate = delegate;
-    this.zeroDetectionFrames = 0;
-    this.initialized = true;
   }
 
   async startCamera(videoEl: HTMLVideoElement, deviceId?: string): Promise<void> {
@@ -881,6 +935,10 @@ export class WebcamTracker {
     this.usingTrackProcessor = false;
     this.bitmapProbeStarted = false;
     this.usingBitmapFallback = false;
+    this.imageCaptureProbeStarted = false;
+    this.usingImageCaptureFallback = false;
+    this.webglProbeStarted = false;
+    this.usingWebglFallback = false;
     this.frameCanvasReady = false;
     this.frameCanvasUpdated = false;
     this.loggedStaticCurrentTime = false;
@@ -916,6 +974,12 @@ export class WebcamTracker {
     this.trackProcessorStop = null;
     this.bitmapLoopStop?.();
     this.bitmapLoopStop = null;
+    this.imageCaptureLoopStop?.();
+    this.imageCaptureLoopStop = null;
+    this.glFrameDispose?.();
+    this.glFrameDispose = null;
+    this.glFrameDraw = null;
+    this.glFrameCanvas = null;
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop());
       this.stream = null;
@@ -935,6 +999,10 @@ export class WebcamTracker {
     this.usingTrackProcessor = false;
     this.bitmapProbeStarted = false;
     this.usingBitmapFallback = false;
+    this.imageCaptureProbeStarted = false;
+    this.usingImageCaptureFallback = false;
+    this.webglProbeStarted = false;
+    this.usingWebglFallback = false;
     this.frameCanvasReady = false;
     this.frameCanvasUpdated = false;
     this.loggedStaticCurrentTime = false;
@@ -1070,8 +1138,11 @@ export class WebcamTracker {
           }
 
           if (this.usingTrackProcessor && !stopped) {
-            const w = vf.displayWidth || vf.codedWidth || 640;
-            const h = vf.displayHeight || vf.codedHeight || 480;
+            const rawW = vf.displayWidth || vf.codedWidth || 640;
+            const rawH = vf.displayHeight || vf.codedHeight || 480;
+            const scale = Math.min(1, 640 / Math.max(1, rawW), 480 / Math.max(1, rawH));
+            const w = Math.max(2, Math.round(rawW * scale));
+            const h = Math.max(2, Math.round(rawH * scale));
             if (!this.frameCanvas) {
               this.frameCanvas = document.createElement('canvas');
             }
@@ -1168,6 +1239,195 @@ export class WebcamTracker {
     await testAndPump();
   }
 
+  private async tryImageCaptureFallback(): Promise<void> {
+    if (this.imageCaptureProbeStarted || !this.stream) return;
+    this.imageCaptureProbeStarted = true;
+
+    const ImageCaptureCtor = (
+      window as unknown as {
+        ImageCapture?: new (track: MediaStreamTrack) => { grabFrame(): Promise<ImageBitmap> };
+      }
+    ).ImageCapture;
+    const track = this.stream.getVideoTracks()[0];
+    if (!ImageCaptureCtor || !track) return;
+
+    let stopped = false;
+    let timer = 0;
+    const cleanup = () => {
+      stopped = true;
+      if (timer) window.clearTimeout(timer);
+    };
+    this.imageCaptureLoopStop = cleanup;
+
+    try {
+      const capture = new ImageCaptureCtor(track);
+      const pump = async () => {
+        if (stopped || !this.stream || this.usingTrackProcessor || this.usingBitmapFallback) {
+          cleanup();
+          return;
+        }
+        try {
+          const bmp = await capture.grabFrame();
+          try {
+            const stats = this.sampleCanvasSource(bmp);
+            if (stats && stats.avgA >= 200 && stats.maxLuma - stats.minLuma > 2) {
+              if (!this.usingImageCaptureFallback) {
+                this.usingImageCaptureFallback = true;
+                this.frameReadbackOpaque = true;
+                this.liveFrameConfirmed = true;
+                addLog(
+                  'success',
+                  'Camera',
+                  `ImageCapture.grabFrame() active (${bmp.width}×${bmp.height}, rgba(${stats.avgR},${stats.avgG},${stats.avgB},${stats.avgA})).`,
+                );
+              }
+              const scale = Math.min(1, 640 / Math.max(1, bmp.width), 480 / Math.max(1, bmp.height));
+              const tw = Math.max(2, Math.round(bmp.width * scale));
+              const th = Math.max(2, Math.round(bmp.height * scale));
+              if (!this.frameCanvas) {
+                this.frameCanvas = document.createElement('canvas');
+              }
+              if (this.frameCanvas.width !== tw || this.frameCanvas.height !== th) {
+                this.frameCanvas.width = tw;
+                this.frameCanvas.height = th;
+              }
+              const fCtx = this.frameCanvas.getContext('2d');
+              if (fCtx) {
+                fCtx.drawImage(bmp, 0, 0, tw, th);
+                this.frameCanvasReady = true;
+                this.frameCanvasUpdated = true;
+              }
+            } else {
+              cleanup();
+              return;
+            }
+          } finally {
+            bmp.close();
+          }
+        } catch {
+          cleanup();
+          return;
+        }
+
+        if (!stopped && this.usingImageCaptureFallback) {
+          timer = window.setTimeout(() => {
+            void pump();
+          }, 33);
+        }
+      };
+
+      await pump();
+    } catch {
+      cleanup();
+    }
+  }
+
+  private tryWebglReadbackFallback(video: HTMLVideoElement): void {
+    if (this.webglProbeStarted || this.usingTrackProcessor || this.usingBitmapFallback || this.usingImageCaptureFallback) {
+      return;
+    }
+    this.webglProbeStarted = true;
+
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, alpha: true });
+    if (!gl) return;
+
+    const vsSrc = `attribute vec2 aPos; varying vec2 vUv; void main() { vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5); gl_Position = vec4(aPos, 0.0, 1.0); }`;
+    const fsSrc = `precision mediump float; uniform sampler2D uTex; varying vec2 vUv; void main() { gl_FragColor = texture2D(uTex, vUv); }`;
+    const compile = (type: number, src: string) => {
+      const sh = gl.createShader(type);
+      if (!sh) return null;
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        gl.deleteShader(sh);
+        return null;
+      }
+      return sh;
+    };
+    const vs = compile(gl.VERTEX_SHADER, vsSrc);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    const prog = gl.createProgram();
+    if (!vs || !fs || !prog) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      if (prog) gl.deleteProgram(prog);
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      return;
+    }
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      gl.deleteProgram(prog);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      return;
+    }
+
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+    const aPos = gl.getAttribLocation(prog, 'aPos');
+    const uTex = gl.getUniformLocation(prog, 'uTex');
+
+    const drawToGl = (v: HTMLVideoElement, w: number, h: number): boolean => {
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+      gl.uniform1i(uTex, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      return true;
+    };
+
+    const disposeGl = () => {
+      gl.deleteTexture(tex);
+      gl.deleteBuffer(vbo);
+      gl.deleteProgram(prog);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+    };
+
+    const scale = Math.min(1, 640 / Math.max(1, video.videoWidth), 480 / Math.max(1, video.videoHeight));
+    const tw = Math.max(2, Math.round(video.videoWidth * scale));
+    const th = Math.max(2, Math.round(video.videoHeight * scale));
+    drawToGl(video, tw, th);
+    const stats = this.sampleCanvasSource(canvas);
+    if (stats && stats.avgA >= 200 && stats.maxLuma - stats.minLuma > 2) {
+      this.glFrameCanvas = canvas;
+      this.glFrameDraw = drawToGl;
+      this.glFrameDispose = disposeGl;
+      this.usingWebglFallback = true;
+      this.frameReadbackOpaque = true;
+      this.liveFrameConfirmed = true;
+      addLog(
+        'success',
+        'Camera',
+        `WebGL2 texImage2D fallback active (${tw}×${th}, rgba(${stats.avgR},${stats.avgG},${stats.avgB},${stats.avgA})).`,
+      );
+    } else {
+      disposeGl();
+    }
+  }
+
   private inspectVideoFrames(video: HTMLVideoElement, source: CanvasImageSource, frameIdx: number): void {
     if (this.liveFrameConfirmed) return;
     const shouldInspect =
@@ -1194,10 +1454,10 @@ export class WebcamTracker {
         this.frameReadbackOpaque = stats.avgA >= 200;
         const hint =
           stats.avgA < 200
-            ? `Canvas drawImage(video) emitted transparent/partial pixels (alpha=${stats.avgA}/255) — WebKitGTK DMA-BUF readback blocked; set WEBKIT_DISABLE_DMABUF_RENDERER=1.`
+            ? `Canvas drawImage(video) emitted transparent/partial pixels (alpha=${stats.avgA}/255) — trying ImageBitmap/WebGL readback fallbacks.`
             : frameIdx === 0
-              ? 'Checking follow-up frames for camera sensor warm-up vs WebKitGTK DMA-BUF / PipeWire pipeline.'
-              : 'Still flat after warm-up; check WEBKIT_DISABLE_DMABUF_RENDERER=1 or PipeWire/libcamera camera feed.';
+              ? 'Checking follow-up frames for camera sensor warm-up vs WebKitGTK GStreamer pipeline.'
+              : 'Still flat after warm-up; verify WEBKIT_GST_DMABUF_SINK_DISABLED=1 or PipeWire/libcamera camera feed.';
         addLog(
           'warn',
           'Camera',
@@ -1209,6 +1469,25 @@ export class WebcamTracker {
         }
         if (stats.avgA < 200 && frameIdx >= 5 && !this.bitmapProbeStarted && !this.usingTrackProcessor) {
           void this.tryBitmapFallback(video);
+        }
+        if (
+          stats.avgA < 200 &&
+          frameIdx >= 10 &&
+          !this.imageCaptureProbeStarted &&
+          !this.usingTrackProcessor &&
+          !this.usingBitmapFallback
+        ) {
+          void this.tryImageCaptureFallback();
+        }
+        if (
+          stats.avgA < 200 &&
+          frameIdx >= 15 &&
+          !this.webglProbeStarted &&
+          !this.usingTrackProcessor &&
+          !this.usingBitmapFallback &&
+          !this.usingImageCaptureFallback
+        ) {
+          this.tryWebglReadbackFallback(video);
         }
       }
     } catch (err) {
@@ -1254,7 +1533,7 @@ export class WebcamTracker {
 
     const perfNow = performance.now();
     const hasSideCanvas =
-      (this.usingTrackProcessor || this.usingBitmapFallback) &&
+      (this.usingTrackProcessor || this.usingBitmapFallback || this.usingImageCaptureFallback) &&
       this.frameCanvasReady &&
       this.frameCanvas;
 
@@ -1283,8 +1562,24 @@ export class WebcamTracker {
       this.lastVideoTime = video.currentTime;
     }
 
-    const rawSource: HTMLVideoElement | HTMLCanvasElement =
+    let rawSource: HTMLVideoElement | HTMLCanvasElement =
       hasSideCanvas && this.frameCanvas ? this.frameCanvas : video;
+
+    if (
+      !hasSideCanvas &&
+      this.usingWebglFallback &&
+      this.glFrameDraw &&
+      this.glFrameCanvas &&
+      video.videoWidth > 0 &&
+      video.videoHeight > 0
+    ) {
+      const scale = Math.min(1, 640 / video.videoWidth, 480 / video.videoHeight);
+      const tw = Math.max(2, Math.round(video.videoWidth * scale));
+      const th = Math.max(2, Math.round(video.videoHeight * scale));
+      if (this.glFrameDraw(video, tw, th)) {
+        rawSource = this.glFrameCanvas;
+      }
+    }
 
     const srcW = rawSource instanceof HTMLVideoElement ? rawSource.videoWidth : rawSource.width;
     const srcH = rawSource instanceof HTMLVideoElement ? rawSource.videoHeight : rawSource.height;

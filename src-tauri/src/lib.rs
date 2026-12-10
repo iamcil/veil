@@ -156,13 +156,12 @@ fn configure_linux_media_permissions<R: tauri::Runtime>(window: &tauri::WebviewW
 pub fn run() {
     #[cfg(target_os = "linux")]
     {
-        // WebKitGTK's DMA-BUF renderer frequently yields transparent/corrupted
-        // pixels on drawImage(video) / WebGL texImage2D(video) on Debian/Wayland
-        // (Mesa, Apple GPU, NVIDIA). Disable it unless the user explicitly overrides.
-        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
-            && std::env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM").is_none()
-        {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        // Do NOT disable WEBKIT_DISABLE_DMABUF_RENDERER globally on Mesa/Wayland
+        // as it forces slow software compositing and can stall MediaPipe WebGL2.
+        // Instead disable GStreamer's raw DMA-BUF video sink so drawImage(video) /
+        // texImage2D(video) yield readable pixels while Three.js & WebGL stay fast.
+        if std::env::var_os("WEBKIT_GST_DMABUF_SINK_DISABLED").is_none() {
+            std::env::set_var("WEBKIT_GST_DMABUF_SINK_DISABLED", "1");
         }
     }
 
@@ -172,8 +171,9 @@ pub fn run() {
     let gdk_backend = std::env::var("GDK_BACKEND").unwrap_or_else(|_| "auto".into());
     let dmabuf_off = std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").unwrap_or_else(|_| "0".into());
     let dmabuf_shm = std::env::var("WEBKIT_DMABUF_RENDERER_FORCE_SHM").unwrap_or_else(|_| "0".into());
+    let gst_dmabuf_off = std::env::var("WEBKIT_GST_DMABUF_SINK_DISABLED").unwrap_or_else(|_| "0".into());
     eprintln!(
-        "[veil] [INFO] [Runtime] Starting Veil v{} on {} (debug={}, session={}, wayland={}, x11={}, gdk={}, dmabuf_off={}, dmabuf_shm={})",
+        "[veil] [INFO] [Runtime] Starting Veil v{} on {} (debug={}, session={}, wayland={}, x11={}, gdk={}, dmabuf_off={}, dmabuf_shm={}, gst_dmabuf_off={})",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         cfg!(debug_assertions),
@@ -182,7 +182,8 @@ pub fn run() {
         display,
         gdk_backend,
         dmabuf_off,
-        dmabuf_shm
+        dmabuf_shm,
+        gst_dmabuf_off
     );
 
     tauri::Builder::default()
