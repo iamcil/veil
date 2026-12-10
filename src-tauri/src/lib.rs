@@ -25,6 +25,18 @@ fn read_local_file(path: String) -> Result<tauri::ipc::Response, String> {
 }
 
 #[tauri::command]
+fn log_cli(level: String, category: String, message: String, detail: Option<String>) {
+    match detail.as_deref() {
+        Some(d) if !d.is_empty() => {
+            eprintln!("[veil] [{}] [{}] {} | {}", level.to_uppercase(), category, message, d);
+        }
+        _ => {
+            eprintln!("[veil] [{}] [{}] {}", level.to_uppercase(), category, message);
+        }
+    }
+}
+
+#[tauri::command]
 fn open_obs_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("obs-output") {
         let _ = existing.show();
@@ -62,8 +74,92 @@ fn is_obs_window_open(app: tauri::AppHandle) -> bool {
     app.get_webview_window("obs-output").is_some()
 }
 
+#[cfg(target_os = "linux")]
+fn configure_linux_media_permissions<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    use webkit2gtk::{
+        glib::prelude::{Cast, ObjectExt},
+        PermissionRequestExt, SettingsExt, UserMediaPermissionRequest,
+        UserMediaPermissionRequestExt, WebViewExt,
+    };
+
+    let label = window.label().to_string();
+    let res = window.with_webview(move |platform_webview| {
+        let wv = platform_webview.inner();
+
+        if let Some(settings) = WebViewExt::settings(&wv) {
+            settings.set_enable_media_stream(true);
+            eprintln!(
+                "[veil] [INFO] [Linux] Enabled WebKitGTK enable-media-stream on window \"{label}\""
+            );
+        } else {
+            eprintln!(
+                "[veil] [WARN] [Linux] WebKitGTK settings unavailable on window \"{label}\""
+            );
+        }
+
+        wv.connect_permission_request(move |view, request| {
+            let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
+            let req_type = request.type_().name();
+            let is_trusted_origin = uri.starts_with("tauri://localhost")
+                || uri.starts_with("http://tauri.localhost")
+                || uri.starts_with("https://tauri.localhost")
+                || (cfg!(debug_assertions)
+                    && (uri.starts_with("http://localhost:")
+                        || uri.starts_with("http://127.0.0.1:")));
+
+            if let Some(media_req) = request.downcast_ref::<UserMediaPermissionRequest>() {
+                let for_audio = media_req.is_for_audio_device();
+                let for_video = media_req.is_for_video_device();
+                if is_trusted_origin && (for_audio || for_video) {
+                    eprintln!(
+                        "[veil] [INFO] [Linux] Granted WebKitGTK UserMediaPermissionRequest (audio={for_audio}, video={for_video}, uri={uri})"
+                    );
+                    request.allow();
+                } else {
+                    eprintln!(
+                        "[veil] [WARN] [Linux] Denied WebKitGTK UserMediaPermissionRequest (trusted={is_trusted_origin}, audio={for_audio}, video={for_video}, uri={uri})"
+                    );
+                    request.deny();
+                }
+                return true;
+            }
+
+            if req_type == "WebKitDeviceInfoPermissionRequest" {
+                if is_trusted_origin {
+                    eprintln!(
+                        "[veil] [INFO] [Linux] Granted WebKitGTK DeviceInfoPermissionRequest (uri={uri})"
+                    );
+                    request.allow();
+                } else {
+                    eprintln!(
+                        "[veil] [WARN] [Linux] Denied WebKitGTK DeviceInfoPermissionRequest (uri={uri})"
+                    );
+                    request.deny();
+                }
+                return true;
+            }
+
+            eprintln!(
+                "[veil] [WARN] [Linux] Unhandled WebKitGTK permission request (type={req_type}, uri={uri})"
+            );
+            false
+        });
+    });
+
+    if let Err(err) = res {
+        eprintln!("[veil] [ERROR] [Linux] Failed to configure WebKitGTK media permissions: {err}");
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    eprintln!(
+        "[veil] [INFO] [Runtime] Starting Veil v{} on {} (debug={})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        cfg!(debug_assertions)
+    );
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -72,11 +168,22 @@ pub fn run() {
                 app.handle()
                     .plugin(tauri_plugin_global_shortcut::Builder::new().build())?;
             }
+
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    configure_linux_media_permissions(&main_win);
+                } else {
+                    eprintln!("[veil] [WARN] [Linux] Main window not found during setup");
+                }
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             read_local_file,
+            log_cli,
             open_obs_window,
             close_obs_window,
             is_obs_window_open

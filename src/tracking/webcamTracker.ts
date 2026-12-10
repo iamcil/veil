@@ -584,10 +584,13 @@ export class WebcamTracker {
 
   async startCamera(videoEl: HTMLVideoElement, deviceId?: string): Promise<void> {
     this.stopCamera();
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'unknown';
+    const secure = typeof window !== 'undefined' ? window.isSecureContext : false;
     addLog(
       'info',
       'Camera',
       deviceId ? `Requesting camera device ${deviceId.slice(0, 8)}...` : 'Requesting default camera...',
+      `origin=${origin}, secureContext=${secure}, hasMediaDevices=${Boolean(navigator.mediaDevices)}`,
     );
 
     const constraints: MediaStreamConstraints = {
@@ -597,7 +600,29 @@ export class WebcamTracker {
         : { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
     };
 
-    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (err) {
+      let videoInputsSummary: string;
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+        videoInputsSummary = `videoinputs=${videoInputs.length}`;
+      } catch (enumErr) {
+        videoInputsSummary = `enumerateDevices error=${enumErr instanceof Error ? enumErr.message : String(enumErr)}`;
+      }
+      const errName = err instanceof DOMException ? err.name : err instanceof Error ? err.name : 'UnknownError';
+      const errMsg = err instanceof Error ? err.message : String(err);
+      addLog(
+        'error',
+        'Camera',
+        `getUserMedia rejected (${errName})`,
+        `${errMsg} | origin=${origin} | secureContext=${secure} | ${videoInputsSummary}`,
+      );
+      throw err;
+    }
+
     this.stream = stream;
     this.video = videoEl;
     videoEl.srcObject = stream;

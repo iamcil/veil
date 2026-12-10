@@ -1,3 +1,5 @@
+import { invoke, isTauri } from '@tauri-apps/api/core';
+
 export type LogLevel = 'info' | 'success' | 'warn' | 'error';
 
 export type LogCategory = 'System' | 'VRM' | 'Camera' | 'Tracker' | 'Bridge';
@@ -31,6 +33,20 @@ function notify() {
   listeners.forEach((cb) => cb(snapshot));
 }
 
+function forwardLogToCli(
+  level: LogLevel,
+  category: LogCategory,
+  message: string,
+  detail?: string,
+): void {
+  try {
+    if (!isTauri()) return;
+    void invoke('log_cli', { level, category, message, detail: detail ?? null }).catch(() => {});
+  } catch {
+    // Ignore outside Tauri runtime
+  }
+}
+
 export function addLog(
   level: LogLevel,
   category: LogCategory,
@@ -47,6 +63,7 @@ export function addLog(
   };
   entries = [...entries.slice(-(MAX_LOGS - 1)), entry];
   notify();
+  forwardLogToCli(level, category, message, detail);
 }
 
 export function getLogs(): LogEntry[] {
