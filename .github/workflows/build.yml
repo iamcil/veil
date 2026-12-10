@@ -59,7 +59,7 @@ jobs:
             pkg-config
 
       - name: Install npm dependencies
-        run: npm ci
+        run: npm install
 
       - name: Build Linux installers (deb, rpm, AppImage)
         if: matrix.platform == 'linux'
