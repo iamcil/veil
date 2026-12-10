@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Upload } from 'lucide-react';
+import { FolderOpen, Layers, Upload } from 'lucide-react';
+import { Button } from './ui/Primitives';
 import {
   CameraPreset,
   StageSettings,
@@ -21,7 +22,8 @@ interface Vtuber2dStageCanvasProps {
   vtuber2dSettings: Vtuber2dSettings;
   onChangeVtuber2dSettings: (next: Vtuber2dSettings) => void;
   cameraPresetRequest: { preset: CameraPreset; nonce: number } | null;
-  onDropImageFile: (file: File) => void;
+  onDropImageFiles: (files: File[]) => void;
+  onImportClick?: () => void;
 }
 
 const IMAGE_EXT_RE = /\.(png|webp|gif|svg|jpe?g)$/i;
@@ -147,7 +149,8 @@ export const Vtuber2dStageCanvas: React.FC<Vtuber2dStageCanvasProps> = ({
   vtuber2dSettings,
   onChangeVtuber2dSettings,
   cameraPresetRequest,
-  onDropImageFile,
+  onDropImageFiles,
+  onImportClick,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -576,13 +579,40 @@ export const Vtuber2dStageCanvas: React.FC<Vtuber2dStageCanvasProps> = ({
       onDrop={(e) => {
         e.preventDefault();
         setDraggingFile(false);
-        const file = e.dataTransfer.files?.[0];
-        if (file && IMAGE_EXT_RE.test(file.name)) {
-          onDropImageFile(file);
+        const files = Array.from(e.dataTransfer.files ?? []).filter((f) =>
+          IMAGE_EXT_RE.test(f.name),
+        );
+        if (files.length > 0) {
+          onDropImageFiles(files);
         }
       }}
     >
       <canvas ref={canvasRef} className="block w-full h-full" />
+
+      {!Object.values(vtuber2dLayers).some(Boolean) && !draggingFile && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
+          <div
+            onMouseDown={(e) => e.stopPropagation()}
+            className="pointer-events-auto w-full max-w-64 rounded-xl border border-line bg-surface-glass backdrop-blur-md p-5 flex flex-col items-center text-center gap-3 cursor-default"
+          >
+            <div className="h-9 w-9 rounded-lg border border-line bg-subtle flex items-center justify-center text-ink-strong">
+              <Layers size={16} strokeWidth={1.75} />
+            </div>
+            <div className="space-y-0.5">
+              <div className="font-display text-sm font-semibold text-ink-strong">
+                No 2D Layers
+              </div>
+              <div className="font-mono text-2xs text-ink-faint">Drop PNG / SVG</div>
+            </div>
+            {onImportClick && (
+              <Button variant="primary" size="sm" className="w-full" onClick={onImportClick}>
+                <FolderOpen size={13} strokeWidth={1.75} />
+                <span>Import 2D</span>
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
 
       {draggingFile && (
         <div className="pointer-events-none absolute inset-4 z-30 rounded-xl border border-dashed border-line-focus bg-surface/95 flex flex-col items-center justify-center gap-2">
@@ -590,10 +620,7 @@ export const Vtuber2dStageCanvas: React.FC<Vtuber2dStageCanvasProps> = ({
             <Upload size={18} strokeWidth={1.75} />
           </div>
           <div className="font-display text-sm font-semibold text-ink-strong">
-            Drop PNG image onto 2D Head layer
-          </div>
-          <div className="font-mono text-2xs text-ink-subtle">
-            Supports PNG, WebP, GIF, SVG layers
+            Drop 2D image layer(s)
           </div>
         </div>
       )}

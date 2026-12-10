@@ -23,12 +23,6 @@ import {
   BridgeState,
   CameraPreset,
   createEmptyTrackingFrame,
-  DEFAULT_PNGTUBER_SETTINGS,
-  DEFAULT_PNGTUBER_SPRITES,
-  DEFAULT_STAGE_SETTINGS,
-  DEFAULT_TRACKING_SETTINGS,
-  DEFAULT_VTUBER_2D_LAYERS,
-  DEFAULT_VTUBER_2D_SETTINGS,
   DockTab,
   LoadedAvatarEntry,
   PngTuberSettings,
@@ -50,6 +44,41 @@ import { MicLipSyncTracker } from './tracking/micLipSync';
 import { sampleDemoTrackingFrame } from './tracking/demoTracker';
 import { applyBridgePacket, BridgePacket } from './tracking/wsBridgeClient';
 import { addLog } from './lib/logger';
+import {
+  delete2dLayerAsset,
+  deletePngSpriteAsset,
+  deleteVrmAsset,
+  loadAll2dLayerAssets,
+  loadAllPngSpriteAssets,
+  loadAllVrmAssets,
+  loadStudioPrefs,
+  save2dLayerAsset,
+  savePngSpriteAsset,
+  saveStudioPrefs,
+  saveVrmAsset,
+} from './lib/storage';
+
+function match2dLayerKey(fileName: string): Vtuber2dLayerKey {
+  const n = fileName.toLowerCase();
+  if (/back.?hair|hair.?back/.test(n)) return 'backHair';
+  if (/front.?hair|hair.?front|bang/.test(n)) return 'frontHair';
+  if (/body|torso|outfit|shirt/.test(n)) return 'body';
+  if (/(eye|blink).*(clos|shut)|^blink/.test(n)) return 'eyesClosed';
+  if (/eye/.test(n)) return 'eyesOpen';
+  if (/mouth.*(open|talk|speak)|talk/.test(n)) return 'mouthOpen';
+  if (/mouth/.test(n)) return 'mouthClosed';
+  return 'head';
+}
+
+function matchPngSlotKey(fileName: string): PngTuberSlotKey {
+  const n = fileName.toLowerCase();
+  if (/(talk|speak|open).*(blink|clos)|(blink|clos).*(talk|speak|open)/.test(n)) {
+    return 'talkingBlink';
+  }
+  if (/talk|speak|open|mouth/.test(n)) return 'talking';
+  if (/blink|clos/.test(n)) return 'blink';
+  return 'idle';
+}
 
 function readInitialZoom(): number {
   try {
@@ -63,12 +92,22 @@ function readInitialZoom(): number {
 }
 
 export function App() {
-  const [studioMode, setStudioMode] = useState<StudioMode>('3d');
+  const [initialPrefs] = useState(() => loadStudioPrefs());
+  const [assetsHydrated, setAssetsHydrated] = useState(false);
+
+  const [studioMode, setStudioMode] = useState<StudioMode>(initialPrefs.studioMode);
   const [uiZoom, setUiZoom] = useState<number>(readInitialZoom);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [activeTab, setActiveTab] = useState<DockTab>('studio');
-  const [advancedSection, setAdvancedSection] = useState<AdvancedSection>('tuning');
+  const [sidebarOpen, setSidebarOpen] = useState(initialPrefs.sidebarOpen);
+  const [activeTab, setActiveTab] = useState<DockTab>(initialPrefs.activeTab);
+  const [advancedSection, setAdvancedSection] = useState<AdvancedSection>(
+    initialPrefs.advancedSection,
+  );
   const [keybindsOpen, setKeybindsOpen] = useState(false);
+
+  // Stage-level hidden inputs for empty-state Import buttons
+  const stageVrmInputRef = useRef<HTMLInputElement | null>(null);
+  const stage2dInputRef = useRef<HTMLInputElement | null>(null);
+  const stagePngInputRef = useRef<HTMLInputElement | null>(null);
 
   // Avatars registry (starts empty — user imports .vrm file)
   const rigsMapRef = useRef<Map<string, VrmRigAdapter>>(new Map());
@@ -80,27 +119,39 @@ export function App() {
 
   // 2D VTuber & PNGTuber state
   const objectUrlsRef = useRef<Set<string>>(new Set());
-  const [vtuber2dLayers, setVtuber2dLayers] = useState<Vtuber2dLayers>(
-    DEFAULT_VTUBER_2D_LAYERS,
-  );
+  const [vtuber2dLayers, setVtuber2dLayers] = useState<Vtuber2dLayers>({
+    backHair: null,
+    body: null,
+    head: null,
+    eyesOpen: null,
+    eyesClosed: null,
+    mouthClosed: null,
+    mouthOpen: null,
+    frontHair: null,
+  });
   const [vtuber2dSettings, setVtuber2dSettings] = useState<Vtuber2dSettings>(
-    DEFAULT_VTUBER_2D_SETTINGS,
+    initialPrefs.vtuber2dSettings,
   );
-  const [pngSprites, setPngSprites] = useState<PngTuberSprites>(DEFAULT_PNGTUBER_SPRITES);
-  const [pngSettings, setPngSettings] = useState<PngTuberSettings>(DEFAULT_PNGTUBER_SETTINGS);
+  const [pngSprites, setPngSprites] = useState<PngTuberSprites>({
+    idle: null,
+    talking: null,
+    blink: null,
+    talkingBlink: null,
+  });
+  const [pngSettings, setPngSettings] = useState<PngTuberSettings>(initialPrefs.pngSettings);
 
   // Tracking & Mic Lip-Sync state
   const trackingFrameRef = useRef<TrackingFrame>(createEmptyTrackingFrame());
   const [trackingMode, setTrackingMode] = useState<TrackingSourceMode>('idle');
   const [trackingSettings, setTrackingSettings] = useState<TrackingSettings>(
-    DEFAULT_TRACKING_SETTINGS,
+    initialPrefs.trackingSettings,
   );
   const trackingSettingsRef = useRef<TrackingSettings>(trackingSettings);
   useEffect(() => {
     trackingSettingsRef.current = trackingSettings;
   }, [trackingSettings]);
 
-  const [stageSettings, setStageSettings] = useState<StageSettings>(DEFAULT_STAGE_SETTINGS);
+  const [stageSettings, setStageSettings] = useState<StageSettings>(initialPrefs.stageSettings);
   const [manualExpressions, setManualExpressions] = useState<Record<string, number>>({});
   const [cameraPresetRequest, setCameraPresetRequest] = useState<{
     preset: CameraPreset;
@@ -128,7 +179,7 @@ export function App() {
   // External WebSocket bridge
   const wsRef = useRef<WebSocket | null>(null);
   const [bridgeState, setBridgeState] = useState<BridgeState>({
-    url: 'ws://localhost:8765',
+    url: initialPrefs.bridgeUrl,
     status: 'disconnected',
     lastError: null,
     packetsReceived: 0,
@@ -146,6 +197,124 @@ export function App() {
       // Ignore storage errors
     }
   }, [uiZoom]);
+
+  // Hydrate stored VRM avatars, 2D layers, and PNG sprites from IndexedDB on mount
+  useEffect(() => {
+    let cancelled = false;
+
+    const hydrate = async () => {
+      try {
+        const [vrmRecords, layerRecords, pngRecords] = await Promise.all([
+          loadAllVrmAssets(),
+          loadAll2dLayerAssets(),
+          loadAllPngSpriteAssets(),
+        ]);
+        if (cancelled) return;
+
+        // 1. Restore 2D layers
+        if (layerRecords.length > 0) {
+          setVtuber2dLayers((prev) => {
+            const next = { ...prev };
+            for (const rec of layerRecords) {
+              if (!next[rec.key]) {
+                const url = URL.createObjectURL(rec.blob);
+                objectUrlsRef.current.add(url);
+                next[rec.key] = { name: rec.name, url };
+              }
+            }
+            return next;
+          });
+        }
+
+        // 2. Restore PNG sprites
+        if (pngRecords.length > 0) {
+          setPngSprites((prev) => {
+            const next = { ...prev };
+            for (const rec of pngRecords) {
+              if (!next[rec.key]) {
+                const url = URL.createObjectURL(rec.blob);
+                objectUrlsRef.current.add(url);
+                next[rec.key] = { name: rec.name, url };
+              }
+            }
+            return next;
+          });
+        }
+
+        // 3. Restore VRM avatars
+        const loadedRigs: VrmRigAdapter[] = [];
+        for (const rec of vrmRecords) {
+          if (cancelled) break;
+          if (rigsMapRef.current.has(rec.id)) continue;
+          try {
+            const file = new File([rec.blob], rec.fileName, { type: rec.blob.type });
+            const rig = await loadVrmFromFile(file, rec.id);
+            if (cancelled) {
+              rig.dispose();
+              break;
+            }
+            rigsMapRef.current.set(rig.id, rig);
+            loadedRigs.push(rig);
+          } catch {
+            // Skip unreadable cached VRM
+          }
+        }
+
+        if (!cancelled && loadedRigs.length > 0) {
+          setAvatars((prev) => {
+            const existingIds = new Set(prev.map((a) => a.id));
+            const appended = loadedRigs.map((r) => r.meta).filter((m) => !existingIds.has(m.id));
+            return [...prev, ...appended];
+          });
+          const preferred =
+            initialPrefs.activeAvatarId && rigsMapRef.current.get(initialPrefs.activeAvatarId)
+              ? rigsMapRef.current.get(initialPrefs.activeAvatarId)!
+              : loadedRigs[0];
+          setActiveAvatarId((curr) => curr ?? preferred.id);
+          setActiveRig((curr) => curr ?? preferred);
+        }
+      } finally {
+        if (!cancelled) {
+          setAssetsHydrated(true);
+        }
+      }
+    };
+
+    hydrate();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [initialPrefs]);
+
+  // Persist user preferences to localStorage
+  useEffect(() => {
+    saveStudioPrefs({
+      studioMode,
+      activeTab,
+      advancedSection,
+      sidebarOpen,
+      trackingSettings,
+      stageSettings,
+      vtuber2dSettings,
+      pngSettings,
+      bridgeUrl: bridgeState.url,
+      activeAvatarId: assetsHydrated ? activeAvatarId : initialPrefs.activeAvatarId,
+    });
+  }, [
+    assetsHydrated,
+    initialPrefs.activeAvatarId,
+    studioMode,
+    activeTab,
+    advancedSection,
+    sidebarOpen,
+    trackingSettings,
+    stageSettings,
+    vtuber2dSettings,
+    pngSettings,
+    bridgeState.url,
+    activeAvatarId,
+  ]);
 
   useEffect(() => {
     const rigsMap = rigsMapRef.current;
@@ -419,6 +588,7 @@ export function App() {
     try {
       const rig = await loadVrmFromFile(file);
       rigsMapRef.current.set(rig.id, rig);
+      void saveVrmAsset(rig.id, file.name, file);
       setAvatars((prev) => [...prev, rig.meta]);
       setActiveAvatarId(rig.id);
       setActiveRig(rig);
@@ -442,6 +612,7 @@ export function App() {
         rigsMapRef.current.delete(id);
         addLog('info', 'VRM', `Removed "${rig.meta.name}" from stage.`);
       }
+      void deleteVrmAsset(id);
       setAvatars((prev) => {
         const next = prev.filter((a) => a.id !== id);
         if (activeAvatarId === id) {
@@ -459,6 +630,7 @@ export function App() {
   const handleUpload2dLayer = useCallback((key: Vtuber2dLayerKey, file: File) => {
     const url = URL.createObjectURL(file);
     objectUrlsRef.current.add(url);
+    void save2dLayerAsset(key, file.name, file);
     setVtuber2dLayers((prev) => {
       const old = prev[key];
       if (old?.url && objectUrlsRef.current.has(old.url)) {
@@ -469,7 +641,23 @@ export function App() {
     });
   }, []);
 
+  const handleImport2dFiles = useCallback(
+    (files: File[]) => {
+      if (files.length === 1) {
+        const key = match2dLayerKey(files[0].name);
+        handleUpload2dLayer(key, files[0]);
+        return;
+      }
+      for (const file of files) {
+        const key = match2dLayerKey(file.name);
+        handleUpload2dLayer(key, file);
+      }
+    },
+    [handleUpload2dLayer],
+  );
+
   const handleClear2dLayer = useCallback((key: Vtuber2dLayerKey) => {
+    void delete2dLayerAsset(key);
     setVtuber2dLayers((prev) => {
       const old = prev[key];
       if (old?.url && objectUrlsRef.current.has(old.url)) {
@@ -483,6 +671,7 @@ export function App() {
   const handleUploadPngSprite = useCallback((key: PngTuberSlotKey, file: File) => {
     const url = URL.createObjectURL(file);
     objectUrlsRef.current.add(url);
+    void savePngSpriteAsset(key, file.name, file);
     setPngSprites((prev) => {
       const old = prev[key];
       if (old?.url && objectUrlsRef.current.has(old.url)) {
@@ -493,7 +682,18 @@ export function App() {
     });
   }, []);
 
+  const handleImportPngFiles = useCallback(
+    (files: File[]) => {
+      for (const file of files) {
+        const key = matchPngSlotKey(file.name);
+        handleUploadPngSprite(key, file);
+      }
+    },
+    [handleUploadPngSprite],
+  );
+
   const handleClearPngSprite = useCallback((key: PngTuberSlotKey) => {
+    void deletePngSpriteAsset(key);
     setPngSprites((prev) => {
       const old = prev[key];
       if (old?.url && objectUrlsRef.current.has(old.url)) {
@@ -771,6 +971,42 @@ export function App() {
         </div>
       </header>
 
+      <input
+        ref={stageVrmInputRef}
+        type="file"
+        accept=".vrm,model/gltf-binary"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handleImportVrmFile(file);
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
+      <input
+        ref={stage2dInputRef}
+        type="file"
+        multiple
+        accept="image/png,image/webp,image/gif,image/svg+xml,image/jpeg"
+        onChange={(e) => {
+          const files = Array.from(e.target.files ?? []);
+          if (files.length > 0) handleImport2dFiles(files);
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
+      <input
+        ref={stagePngInputRef}
+        type="file"
+        multiple
+        accept="image/png,image/webp,image/gif,image/svg+xml,image/jpeg"
+        onChange={(e) => {
+          const files = Array.from(e.target.files ?? []);
+          if (files.length > 0) handleImportPngFiles(files);
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
+
       {/* Workspace Row: 3D Stage + Collapsible Right Sidebar */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         <main className="relative flex-1 min-w-0 h-full overflow-hidden bg-canvas">
@@ -783,6 +1019,8 @@ export function App() {
               manualExpressions={manualExpressions}
               cameraPresetRequest={cameraPresetRequest}
               onDropVrmFile={handleImportVrmFile}
+              vrmLoading={vrmLoading}
+              onImportClick={() => stageVrmInputRef.current?.click()}
             />
           )}
 
@@ -797,7 +1035,8 @@ export function App() {
               vtuber2dSettings={vtuber2dSettings}
               onChangeVtuber2dSettings={setVtuber2dSettings}
               cameraPresetRequest={cameraPresetRequest}
-              onDropImageFile={(file) => handleUpload2dLayer('head', file)}
+              onDropImageFiles={handleImport2dFiles}
+              onImportClick={() => stage2dInputRef.current?.click()}
             />
           )}
 
@@ -813,7 +1052,8 @@ export function App() {
               pngSettings={pngSettings}
               onChangePngSettings={setPngSettings}
               cameraPresetRequest={cameraPresetRequest}
-              onDropSpriteFile={(file) => handleUploadPngSprite('idle', file)}
+              onDropSpriteFiles={handleImportPngFiles}
+              onImportClick={() => stagePngInputRef.current?.click()}
             />
           )}
 
@@ -994,11 +1234,13 @@ export function App() {
           vtuber2dSettings={vtuber2dSettings}
           onChangeVtuber2dSettings={setVtuber2dSettings}
           onUpload2dLayer={handleUpload2dLayer}
+          onImport2dFiles={handleImport2dFiles}
           onClear2dLayer={handleClear2dLayer}
           pngSprites={pngSprites}
           pngSettings={pngSettings}
           onChangePngSettings={setPngSettings}
           onUploadPngSprite={handleUploadPngSprite}
+          onImportPngFiles={handleImportPngFiles}
           onClearPngSprite={handleClearPngSprite}
         />
       </div>

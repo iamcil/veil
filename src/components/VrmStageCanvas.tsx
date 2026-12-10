@@ -2,7 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { Upload } from 'lucide-react';
+import { Box, FolderOpen, Upload } from 'lucide-react';
+import { Button } from './ui/Primitives';
 import {
   CameraPreset,
   StageSettings,
@@ -21,6 +22,8 @@ interface VrmStageCanvasProps {
   manualExpressions: Record<string, number>;
   cameraPresetRequest: { preset: CameraPreset; nonce: number } | null;
   onDropVrmFile: (file: File) => void;
+  vrmLoading?: boolean;
+  onImportClick?: () => void;
 }
 
 function createContactShadowTexture(): THREE.CanvasTexture {
@@ -100,6 +103,8 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
   manualExpressions,
   cameraPresetRequest,
   onDropVrmFile,
+  vrmLoading = false,
+  onImportClick,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [contextLost, setContextLost] = useState(false);
@@ -595,16 +600,41 @@ export const VrmStageCanvas: React.FC<VrmStageCanvasProps> = ({
         </div>
       )}
 
+      {!rig && !draggingFile && !contextLost && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
+          <div className="pointer-events-auto w-full max-w-64 rounded-xl border border-line bg-surface-glass backdrop-blur-md p-5 flex flex-col items-center text-center gap-3">
+            <div className="h-9 w-9 rounded-lg border border-line bg-subtle flex items-center justify-center text-ink-strong">
+              <Box size={16} strokeWidth={1.75} />
+            </div>
+            <div className="space-y-0.5">
+              <div className="font-display text-sm font-semibold text-ink-strong">
+                {vrmLoading ? 'Loading Avatar...' : 'No 3D Avatar'}
+              </div>
+              <div className="font-mono text-2xs text-ink-faint">Drop .vrm file</div>
+            </div>
+            {onImportClick && (
+              <Button
+                variant="primary"
+                size="sm"
+                className="w-full"
+                loading={vrmLoading}
+                onClick={onImportClick}
+              >
+                <FolderOpen size={13} strokeWidth={1.75} />
+                <span>Import .vrm</span>
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
       {draggingFile && (
         <div className="pointer-events-none absolute inset-4 z-30 rounded-xl border border-dashed border-line-focus bg-surface/95 flex flex-col items-center justify-center gap-2">
           <div className="h-10 w-10 rounded-lg border border-line bg-subtle flex items-center justify-center text-ink-strong">
             <Upload size={18} strokeWidth={1.75} />
           </div>
           <div className="font-display text-sm font-semibold text-ink-strong">
-            Drop .vrm model to load onto stage
-          </div>
-          <div className="font-mono text-2xs text-ink-subtle">
-            Supports VRM 0.x and VRM 1.0 avatars
+            Drop .vrm model
           </div>
         </div>
       )}

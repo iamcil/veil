@@ -3,7 +3,7 @@ import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { VrmRigAdapter, wrapPixivVrm } from './VrmRigAdapter';
 import { addLog } from '../lib/logger';
 
-export async function loadVrmFromFile(file: File): Promise<VrmRigAdapter> {
+export async function loadVrmFromFile(file: File, existingId?: string): Promise<VrmRigAdapter> {
   addLog('info', 'VRM', `Loading "${file.name}" (${(file.size / 1024 / 1024).toFixed(2)} MB)...`);
   const objectUrl = URL.createObjectURL(file);
 
@@ -30,7 +30,7 @@ export async function loadVrmFromFile(file: File): Promise<VrmRigAdapter> {
       vrm.humanoid.autoUpdateHumanBones = true;
     }
 
-    const id = `vrm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const id = existingId || `vrm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const rig = wrapPixivVrm(vrm, id, file.name, objectUrl);
 
     addLog(

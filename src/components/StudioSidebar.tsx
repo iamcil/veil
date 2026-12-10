@@ -96,12 +96,14 @@ interface StudioSidebarProps {
   vtuber2dSettings: Vtuber2dSettings;
   onChangeVtuber2dSettings: (next: Vtuber2dSettings) => void;
   onUpload2dLayer: (key: Vtuber2dLayerKey, file: File) => void;
+  onImport2dFiles: (files: File[]) => void;
   onClear2dLayer: (key: Vtuber2dLayerKey) => void;
   // PNGTuber
   pngSprites: PngTuberSprites;
   pngSettings: PngTuberSettings;
   onChangePngSettings: (next: PngTuberSettings) => void;
   onUploadPngSprite: (key: PngTuberSlotKey, file: File) => void;
+  onImportPngFiles: (files: File[]) => void;
   onClearPngSprite: (key: PngTuberSlotKey) => void;
 }
 
@@ -182,17 +184,21 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
   vtuber2dSettings,
   onChangeVtuber2dSettings,
   onUpload2dLayer,
+  onImport2dFiles,
   onClear2dLayer,
   pngSprites,
   pngSettings,
   onChangePngSettings,
   onUploadPngSprite,
+  onImportPngFiles,
   onClearPngSprite,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const layer2dInputRef = useRef<HTMLInputElement | null>(null);
+  const bulk2dInputRef = useRef<HTMLInputElement | null>(null);
   const pending2dLayerRef = useRef<Vtuber2dLayerKey>('head');
   const pngInputRef = useRef<HTMLInputElement | null>(null);
+  const bulkPngInputRef = useRef<HTMLInputElement | null>(null);
   const pendingPngSlotRef = useRef<PngTuberSlotKey>('idle');
   const [bridgeUrlInput, setBridgeUrlInput] = useState(bridgeState.url);
   const [copiedSchema, setCopiedSchema] = useState(false);
@@ -214,9 +220,21 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
     e.target.value = '';
   };
 
+  const handleBulk2dFilesChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    if (files.length > 0) onImport2dFiles(files);
+    e.target.value = '';
+  };
+
   const handlePngFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) onUploadPngSprite(pendingPngSlotRef.current, file);
+    e.target.value = '';
+  };
+
+  const handleBulkPngFilesChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    if (files.length > 0) onImportPngFiles(files);
     e.target.value = '';
   };
 
@@ -394,6 +412,24 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                   onChange={handle2dLayerFileChange}
                   className="hidden"
                 />
+                <input
+                  ref={bulk2dInputRef}
+                  type="file"
+                  multiple
+                  accept="image/png,image/webp,image/gif,image/svg+xml,image/jpeg"
+                  onChange={handleBulk2dFilesChange}
+                  className="hidden"
+                />
+
+                <Button
+                  variant={Object.values(vtuber2dLayers).some(Boolean) ? 'outline' : 'primary'}
+                  size="sm"
+                  className="w-full"
+                  onClick={() => bulk2dInputRef.current?.click()}
+                >
+                  <FolderOpen size={13} strokeWidth={1.75} />
+                  <span>Import 2D</span>
+                </Button>
 
                 <div className="divide-y divide-line-subtle rounded-lg border border-line bg-surface overflow-hidden">
                   {VTUBER_2D_LAYER_LABELS.map(({ key, label }) => {
@@ -482,6 +518,24 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                   onChange={handlePngFileChange}
                   className="hidden"
                 />
+                <input
+                  ref={bulkPngInputRef}
+                  type="file"
+                  multiple
+                  accept="image/png,image/webp,image/gif,image/svg+xml,image/jpeg"
+                  onChange={handleBulkPngFilesChange}
+                  className="hidden"
+                />
+
+                <Button
+                  variant={Object.values(pngSprites).some(Boolean) ? 'outline' : 'primary'}
+                  size="sm"
+                  className="w-full"
+                  onClick={() => bulkPngInputRef.current?.click()}
+                >
+                  <FolderOpen size={13} strokeWidth={1.75} />
+                  <span>Import PNG</span>
+                </Button>
 
                 <div className="divide-y divide-line-subtle rounded-lg border border-line bg-surface overflow-hidden">
                   {PNG_SPRITE_SLOTS.map(({ key, label, hint }) => {
