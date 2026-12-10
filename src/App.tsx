@@ -18,6 +18,7 @@ import { PngTuberStageCanvas } from './components/PngTuberStageCanvas';
 import { StudioSidebar } from './components/StudioSidebar';
 import { ModeSelector } from './components/ModeSelector';
 import { KeybindsModal } from './components/KeybindsModal';
+import { TauriTitleBar } from './components/TauriTitleBar';
 import {
   AdvancedSection,
   BridgeState,
@@ -889,6 +890,9 @@ export function App() {
         muted
         className="pointer-events-none fixed -left-[9999px] top-0 w-16 h-12 opacity-0"
       />
+
+      {/* Desktop Window Title Bar (active only inside Tauri runtime) */}
+      <TauriTitleBar />
 
       {/* Top Bar with Always-Visible Privacy & Mic Toggles */}
       <header className="h-12 px-4 sm:px-5 bg-sidebar border-b border-line flex items-center justify-between gap-3 shrink-0 select-none">
