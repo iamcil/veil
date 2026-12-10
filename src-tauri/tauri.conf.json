@@ -33,6 +33,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "AudioVideo",
+    "shortDescription": "Monochrome VRM, 2D VTuber, and PNGTuber studio",
+    "longDescription": "Veil is a monochrome VRM, 2D VTuber, and PNGTuber studio with live webcam face, hand, and body tracking, microphone lip-sync, and external tracking bridge support.",
     "macOS": {
       "entitlements": "Entitlements.plist"
     },
